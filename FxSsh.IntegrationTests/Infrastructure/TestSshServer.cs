@@ -66,7 +66,7 @@ namespace FxSsh.IntegrationTests.Infrastructure
             Log.Configure(new LogOptions
             {
                 MinLevel = LogLevel.Trace,
-                Sink = new ConsoleLogSink(),
+                Sink = AsyncConsoleLogSink.Instance,
             });
 
             var rootPath = Path.Combine(Path.GetTempPath(), "fxssh-it-" + Guid.NewGuid().ToString("N"));

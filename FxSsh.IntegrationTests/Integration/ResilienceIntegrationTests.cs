@@ -43,18 +43,71 @@ namespace FxSsh.IntegrationTests.Integration
             return ((IPEndPoint)probe.LocalEndPoint!).Port;
         }
 
-        private static (string Command, string SkipReason) HeavyTrafficCommand()
+        /// <summary>
+        /// Payload command for the heavy-traffic scenarios, plus the local path
+        /// of the file it creates.
+        ///
+        /// The name is unique per call: <c>fsutil file createnew</c> refuses to
+        /// create over an existing file, and the abrupt-disconnect scenario
+        /// kills the client long before the command's own <c>del</c> runs, so a
+        /// fixed name would leave a 550 MB file behind and make every later run
+        /// of these scenarios fail with exit code 1.
+        /// </summary>
+        private static (string Command, string PayloadPath, string SkipReason) HeavyTrafficCommand()
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
                 // ~550 MB through the channel: create a sparse file, stream
                 // it via bsdtar (ships with the OS) and clean up. (cmd is
                 // the fixture's exec shell on Windows.)
-                return ("fsutil file createnew %TEMP%\\fxssh-rekey.tmp 550000000 && tar -cf - -C %TEMP% fxssh-rekey.tmp && del %TEMP%\\fxssh-rekey.tmp", "");
+                var name = "fxssh-rekey-" + Guid.NewGuid().ToString("N") + ".tmp";
+                return ($"fsutil file createnew %TEMP%\\{name} 550000000 && tar -cf - -C %TEMP% {name} && del %TEMP%\\{name}",
+                    Path.Combine(Path.GetTempPath(), name), "");
             }
 
-            return ("head -c 550M /dev/zero", "");
+            return ("head -c 550M /dev/zero", string.Empty, "");
         }
+
+        /// <summary>
+        /// Drop the payload a scenario may have left behind (a killed client
+        /// never reaches the command's own cleanup).
+        ///
+        /// The abrupt-disconnect scenario deletes while the server-side command
+        /// may still be creating its 550 MB file, and Windows refuses to delete
+        /// a file that is still open, so retry for a bounded while instead of
+        /// giving up on the first sharing violation.
+        /// </summary>
+        private static void TryDeletePayload(string payloadPath)
+        {
+            if (payloadPath.Length == 0)
+                return;
+
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+            while (true)
+            {
+                try
+                {
+                    File.Delete(payloadPath);
+                    return;
+                }
+                catch (IOException)
+                {
+                    // Still open by the server-side command.
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+
+                if (DateTime.UtcNow >= deadline)
+                    return;
+
+                Thread.Sleep(200);
+            }
+        }
+
+        /// <summary>Last part of a stream, so a failure message stays readable when the payload is huge.</summary>
+        private static string Tail(string text, int limit = 1_500)
+            => text.Length <= limit ? text : "..." + text[^limit..];
 
         [IntegrationTestMethod]
         public async Task Session_rekeys_after_heavy_traffic()
@@ -68,15 +121,26 @@ namespace FxSsh.IntegrationTests.Integration
             // >512 MB of flow crosses the rekey threshold mid stream: the
             // server starts a second key exchange while the client keeps
             // streaming, and both sides must come out consistent.
-            var (command, skip) = HeavyTrafficCommand();
+            var (command, payload, skip) = HeavyTrafficCommand();
             if (skip.Length > 0)
                 Assert.Inconclusive(skip);
 
-            var result = OpenSshClient.Ssh(
-                $"{OpenSshClient.CommonOptions(server.Port, key)} -o BatchMode=yes {OpenSshClient.Target(TestSshServer.Username)} \"{command}\"",
-                timeoutMs: 240_000);
+            OpenSshClient.RunResult result;
+            try
+            {
+                result = OpenSshClient.Ssh(
+                    $"{OpenSshClient.CommonOptions(server.Port, key)} -o BatchMode=yes {OpenSshClient.Target(TestSshServer.Username)} \"{command}\"",
+                    timeoutMs: 240_000);
+            }
+            finally
+            {
+                TryDeletePayload(payload);
+            }
 
-            Assert.AreEqual(0, result.ExitCode, $"stderr: {result.StandardError}");
+            // The remote command's own error output arrives as channel data,
+            // so a failure has to report stdout as well as the client log.
+            if (result.ExitCode != 0)
+                Assert.Fail($"exit {result.ExitCode}; stdout: {Tail(result.StandardOutput)}{Environment.NewLine}stderr: {Tail(result.StandardError)}");
         }
 
         [IntegrationTestMethod]
@@ -88,14 +152,23 @@ namespace FxSsh.IntegrationTests.Integration
             var key = OpenSshClient.GenerateKeyPair(_tempDir);
             server.AcceptedFingerprints.Add("*");
 
-            var (command, skip) = HeavyTrafficCommand();
+            var (command, payload, skip) = HeavyTrafficCommand();
             if (skip.Length > 0)
                 Assert.Inconclusive(skip);
 
-            var ssh = OpenSshClient.StartSsh(
-                $"{OpenSshClient.CommonOptions(server.Port, key)} -o BatchMode=yes {OpenSshClient.Target(TestSshServer.Username)} \"{command}\"");
-            await Task.Delay(2_000); // let the stream fill
-            try { ssh.Kill(entireProcessTree: true); } catch { }
+            try
+            {
+                var ssh = OpenSshClient.StartSsh(
+                    $"{OpenSshClient.CommonOptions(server.Port, key)} -o BatchMode=yes {OpenSshClient.Target(TestSshServer.Username)} \"{command}\"");
+                await Task.Delay(2_000); // let the stream fill
+                try { ssh.Kill(entireProcessTree: true); } catch { }
+            }
+            finally
+            {
+                // Killing the client is the point of this test, so the command's
+                // own cleanup never runs: drop the payload here instead.
+                TryDeletePayload(payload);
+            }
 
             // The server must survive: a fresh session still works.
             var probe = OpenSshClient.Ssh(

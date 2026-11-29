@@ -30,22 +30,35 @@ namespace FxSsh.Tests.Services
             var (session, client, clientSocket, serverTask) = await CreateEstablishedSessionAsync();
             try
             {
+                // The client's last handshake read is the server NEWKEYS frame,
+                // which the send pump can deliver before the NEWKEYS handler
+                // assigns _algorithms (the frame is enqueued first, under the
+                // same lock). Capturing the field right after the handshake
+                // would race that first swap and observe null; the answered
+                // round trip proves the handler completed.
+                Assert.IsTrue(client.ExchangeGlobalRequest(), "encrypted traffic must flow after the handshake");
+
                 var first = GetClientEncryption(session);
                 Assert.IsFalse(IsDisposed(first));
 
                 client.Rekey();
 
-                var second = GetClientEncryption(session);
-                Assert.AreNotSame(first, second, "the NEWKEYS swap must install a fresh algorithm set");
-                Assert.IsFalse(IsDisposed(second));
+                // Reading the server NEWKEYS frame does not prove the swap
+                // happened: the session enqueues that frame *before* it
+                // replaces _algorithms, so the send pump can already deliver it
+                // while the handler is still between those two statements.
+                // Capturing the field here would therefore race the swap and
+                // sometimes observe the old set (AreSame below).
+                //
+                // The answered round trip is the real barrier: the single
+                // message loop can only respond after the NEWKEYS handler
+                // (swap + dispose) completed, and the session is still alive,
+                // so the teardown cannot be the disposer.
                 Assert.IsTrue(client.ExchangeGlobalRequest(), "encrypted traffic must still flow after the rekey");
 
-                // The server NEWKEYS frame is queued before the swap and the
-                // disposal that follows it, so reading the frame does not yet
-                // prove the old set was released. The answered round trip
-                // does: the single message loop can only respond after the
-                // NEWKEYS handler (swap + dispose) completed, and the session
-                // is still alive, so the teardown cannot be the disposer.
+                var second = GetClientEncryption(session);
+                Assert.AreNotSame(first, second, "the NEWKEYS swap must install a fresh algorithm set");
+                Assert.IsFalse(IsDisposed(second), "the freshly installed cipher must not be disposed");
                 Assert.IsTrue(IsDisposed(first), "the previous cipher must be disposed deterministically on rekey");
             }
             finally
@@ -60,13 +73,20 @@ namespace FxSsh.Tests.Services
         public async Task Teardown_disposes_the_negotiated_algorithm_set()
         {
             var (session, client, clientSocket, serverTask) = await CreateEstablishedSessionAsync();
-            // Capture before teardown: ReleaseAlgorithms clears the field, so
-            // the captured instance is the only handle left to assert on.
-            var cipher = GetClientEncryption(session);
+            EncryptionAlgorithm cipher;
             try
             {
-                Assert.IsFalse(IsDisposed(cipher));
+                // Same barrier as above: the handshake only proves the server
+                // NEWKEYS frame reached us, and that frame is enqueued before
+                // the handler assigns _algorithms, so the single message loop
+                // can only answer once the swap really happened.
                 Assert.IsTrue(client.ExchangeGlobalRequest(), "encrypted traffic must flow after the handshake");
+
+                // Capture before teardown: ReleaseAlgorithms clears the field,
+                // so the captured instance is the only handle left to assert
+                // on once every pump stopped.
+                cipher = GetClientEncryption(session);
+                Assert.IsFalse(IsDisposed(cipher));
             }
             finally
             {

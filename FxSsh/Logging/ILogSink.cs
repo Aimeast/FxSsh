@@ -5,7 +5,14 @@ namespace FxSsh.Logging
 {
     /// <summary>
     /// Log output destination. Implementations are responsible for their own
-    /// thread safety; the framework never blocks the hot path on a sink.
+    /// thread safety.
+    ///
+    /// <see cref="Write"/> is called synchronously on the thread that emits the
+    /// entry, which includes the session's protocol pumps. A sink that blocks -
+    /// because its destination is slow, full, or not being drained - therefore
+    /// stalls the session it is logging for. Buffer asynchronously (queue on a
+    /// writer thread, or drop) when the destination can block; only sinks of a
+    /// known-fast destination may write inline.
     /// </summary>
     public interface ILogSink
     {

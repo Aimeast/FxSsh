@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace FxSsh.IntegrationTests.Infrastructure
@@ -140,6 +141,16 @@ namespace FxSsh.IntegrationTests.Infrastructure
             => RunProcess(SshPath, arguments, environment, stdin, timeoutMs, workingDirectory);
 
         /// <summary>
+        /// Async variant of <see cref="Ssh"/>. Use it whenever several clients
+        /// run at the same time: each synchronous call parks a thread-pool
+        /// thread for the whole session, and those parked threads are the ones
+        /// that would otherwise drain the client's output pipes (see
+        /// <see cref="RunProcessAsync"/>).
+        /// </summary>
+        public static Task<RunResult> SshAsync(string arguments, IReadOnlyDictionary<string, string>? environment = null, string? stdin = null, int timeoutMs = 60_000, string? workingDirectory = null)
+            => RunProcessAsync(SshPath, arguments, environment, stdin, timeoutMs, workingDirectory);
+
+        /// <summary>
         /// Run ssh with a raw byte stdin/stdout path. Text helpers decode as
         /// UTF-8, which corrupts binary channel streams; transport tests
         /// hash and compare the exact bytes instead.
@@ -224,6 +235,31 @@ namespace FxSsh.IntegrationTests.Infrastructure
         }
 
         public static RunResult RunProcess(string fileName, string arguments, IReadOnlyDictionary<string, string>? environment = null, string? stdin = null, int timeoutMs = 60_000, string? workingDirectory = null)
+            => RunProcessAsync(fileName, arguments, environment, stdin, timeoutMs, workingDirectory).GetAwaiter().GetResult();
+
+        /// <summary>
+        /// Runs one process to completion, draining both output pipes from the
+        /// moment it starts, on dedicated threads.
+        ///
+        /// Draining is not optional and not something to leave to the thread
+        /// pool. The Win32 OpenSSH client parks inside its channel teardown
+        /// (<c>chan_shutdown_read</c> -&gt; <c>fileio_close</c>) until its pending
+        /// pipe writes complete, which never happens while the other end of the
+        /// pipe is not actually being read; the client then sits there long
+        /// after the command's output arrived, until it is killed. A pool-based
+        /// reader that is queued rather than running is enough to trigger that,
+        /// which is why the drains here own a thread each.
+        ///
+        /// Standard input is redirected and closed for the same reason: the
+        /// client must not inherit the test host's standard input (under a test
+        /// runner that handle is the runner's own IPC channel), and an
+        /// immediate EOF is what a non-interactive <c>ssh command</c> expects.
+        ///
+        /// On timeout the process tree is killed and the client's last output
+        /// plus its exit/stream state is attached to the exception, which is
+        /// what identifies the step that stopped making progress.
+        /// </summary>
+        public static async Task<RunResult> RunProcessAsync(string fileName, string arguments, IReadOnlyDictionary<string, string>? environment = null, string? stdin = null, int timeoutMs = 60_000, string? workingDirectory = null)
         {
             var psi = new ProcessStartInfo
             {
@@ -232,7 +268,7 @@ namespace FxSsh.IntegrationTests.Infrastructure
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
-                RedirectStandardInput = stdin != null,
+                RedirectStandardInput = true,
                 CreateNoWindow = true,
             };
 
@@ -247,25 +283,93 @@ namespace FxSsh.IntegrationTests.Infrastructure
 
             using var process = Process.Start(psi) ?? throw new InvalidOperationException($"failed to start {fileName}");
 
-            if (stdin != null)
+            // Start both drains before anything can block: each one owns a
+            // thread, so it keeps reading even when the pool is busy - a reader
+            // that is merely scheduled is as good as no reader to the client.
+            var stdout = ReadToEndOnDedicatedThread(process.StandardOutput);
+            var stderr = ReadToEndOnDedicatedThread(process.StandardError);
+
+            try
             {
-                process.StandardInput.Write(stdin);
-                process.StandardInput.Close();
+                if (stdin != null)
+                    await process.StandardInput.WriteAsync(stdin).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                // The process exited before consuming all input; the exit code
+                // and stderr explain why.
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                // EOF for the child; never inherit the parent's stdin instead.
+                try { process.StandardInput.Close(); } catch { }
             }
 
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var stderr = process.StandardError.ReadToEndAsync();
-
-            if (!process.WaitForExit(timeoutMs))
+            using var timeout = new CancellationTokenSource(timeoutMs);
+            try
             {
+                await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                var exited = false;
+                try { exited = process.HasExited; } catch { }
+
                 try { process.Kill(entireProcessTree: true); } catch { }
-                throw new TimeoutException($"{Path.GetFileName(fileName)} {arguments} did not finish within {timeoutMs} ms");
+
+                var output = await CollectAsync(stdout).ConfigureAwait(false);
+                var error = await CollectAsync(stderr).ConfigureAwait(false);
+                throw new TimeoutException(
+                    $"{Path.GetFileName(fileName)} {arguments} did not finish within {timeoutMs} ms" +
+                    $" (exited={exited}, stdoutDrained={stdout.IsCompleted}," +
+                    $" stderrDrained={stderr.IsCompleted})." +
+                    $"{Environment.NewLine}stdout: {Summarize(output)}" +
+                    $"{Environment.NewLine}stderr: {Summarize(error)}");
             }
 
-            return new RunResult(
-                process.ExitCode,
-                stdout.GetAwaiter().GetResult(),
-                stderr.GetAwaiter().GetResult());
+            return new RunResult(process.ExitCode, await stdout.ConfigureAwait(false), await stderr.ConfigureAwait(false));
+        }
+
+        /// <summary>
+        /// Drain one output pipe on a thread of its own instead of the thread
+        /// pool: the Win32 OpenSSH client waits for its pending pipe writes at
+        /// exit, so a reader that is queued rather than running stalls it.
+        /// </summary>
+        private static Task<string> ReadToEndOnDedicatedThread(StreamReader reader)
+            => Task.Factory.StartNew(
+                reader.ReadToEnd,
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+
+        /// <summary>
+        /// Wait for an output drain after the process was killed. The pipes are
+        /// at EOF by then, but a bounded wait keeps a stuck reader from turning
+        /// a reported timeout into a second hang.
+        /// </summary>
+        private static async Task<string> CollectAsync(Task<string> drain)
+        {
+            try
+            {
+                return await drain.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        /// <summary>Keep a failure message readable: report the tail of the output.</summary>
+        private static string Summarize(string text)
+        {
+            const int limit = 2_000;
+            var trimmed = text.Trim();
+            if (trimmed.Length == 0)
+                return "(empty)";
+            return trimmed.Length <= limit ? trimmed : "..." + trimmed[^limit..];
         }
 
         public readonly record struct RunResult(int ExitCode, string StandardOutput, string StandardError);

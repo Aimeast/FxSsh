@@ -246,15 +246,15 @@ namespace FxSsh.IntegrationTests.Integration
             var key = OpenSshClient.GenerateKeyPair(_tempDir);
             server.AcceptedFingerprints.Add("*");
 
-            var sessions = Enumerable.Range(0, 12).Select(index => Task.Run(() =>
+            var sessions = Enumerable.Range(0, 12).Select(async index =>
             {
                 var marker = $"parallel-session-{index}";
-                var result = OpenSshClient.Ssh(
+                var result = await OpenSshClient.SshAsync(
                     $"{OpenSshClient.CommonOptions(server.Port, key)} -o BatchMode=yes " +
                     $"{OpenSshClient.Target(TestSshServer.Username)} \"echo {marker}\"",
                     timeoutMs: 60_000);
                 return (marker, result);
-            })).ToArray();
+            }).ToArray();
 
             var results = await Task.WhenAll(sessions).WaitAsync(TimeSpan.FromSeconds(120));
             foreach (var (marker, result) in results)
