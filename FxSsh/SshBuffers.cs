@@ -108,7 +108,7 @@ namespace FxSsh
             ArgumentNullException.ThrowIfNull(array);
 
             // Only accept buffers that belong to this pool's bucket sizes.
-            if (array.Length < MinBucketSize || array.Length > MaxBucketSize || (array.Length & (array.Length - 1)) != 0)
+            if (!IsPoolBucketSize(array.Length))
                 return;   // not ours: drop silently rather than corrupt the pool
 
             if (clearArray)
@@ -145,18 +145,64 @@ namespace FxSsh
             // unconditionally and the rollback undoes exactly those two
             // operations, so a rejected return cannot desynchronise the count
             // from the stack contents.
+            TryPushShared(bucket, array);
+        }
+
+        private bool TryPushShared(int bucket, byte[] array)
+        {
             var sharedCount = Interlocked.Increment(ref _sharedCounts[bucket]);
             var sharedBytes = Interlocked.Add(ref _sharedBytes[bucket], array.Length);
             if (sharedCount <= SharedStackCapacity && sharedBytes <= SharedBucketByteLimit)
             {
                 _sharedStacks[bucket].Push(array);
+                return true;
             }
-            else
-            {
-                Interlocked.Decrement(ref _sharedCounts[bucket]);
-                Interlocked.Add(ref _sharedBytes[bucket], -array.Length);
-            }
+
+            Interlocked.Decrement(ref _sharedCounts[bucket]);
+            Interlocked.Add(ref _sharedBytes[bucket], -array.Length);
+            return false;
         }
+
+        /// <summary>
+        /// Pushes a buffer straight to the bounded shared stack, bypassing the
+        /// per-thread cache. Exposed internally for tests that verify the
+        /// shared bucket capacity independently of thread-local cache state.
+        /// </summary>
+        internal bool TryReturnToShared(byte[] array)
+        {
+            ArgumentNullException.ThrowIfNull(array);
+            return IsPoolBucketSize(array.Length) && TryPushShared(GetBucketIndex(array.Length), array);
+        }
+
+        /// <summary>
+        /// Returns the number of buffers currently parked in the shared bucket
+        /// for <paramref name="minimumLength"/>. Intended for tests.
+        /// </summary>
+        internal int GetSharedBufferCount(int minimumLength)
+        {
+            if (minimumLength < 0)
+                throw new ArgumentOutOfRangeException(nameof(minimumLength));
+            if (minimumLength > MaxBucketSize)
+                return 0;
+            return Volatile.Read(ref _sharedCounts[GetBucketIndex(minimumLength)]);
+        }
+
+        /// <summary>
+        /// Maximum number of buffers of the bucket backing
+        /// <paramref name="minimumLength"/> that can be retained by one
+        /// thread's local cache. Intended for tests that exercise the
+        /// cross-thread return path without hard-coding cache constants.
+        /// </summary>
+        internal static int MaxThreadCacheCount(int minimumLength)
+        {
+            if (minimumLength <= 0 || minimumLength > MaxBucketSize)
+                return 0;
+            var bucketSize = GetBucketSize(GetBucketIndex(minimumLength));
+            return Math.Min(TlsStackCapacity, TlsCacheByteLimit / bucketSize);
+        }
+
+        private static bool IsPoolBucketSize(int length)
+            => length >= MinBucketSize && length <= MaxBucketSize && (length & (length - 1)) == 0;
 
         private static int GetBucketIndex(int size)
         {

@@ -84,17 +84,38 @@ namespace FxSsh.Tests.Wire
         }
 
         [TestMethod]
+        public void Shared_bucket_holds_a_full_peer_window_of_data_packet_buffers()
+        {
+            // The send path frames 64 maximum-size data packets into 64 KiB
+            // bucket buffers, i.e. one OpenSSH 2 MiB peer window is 4 MiB.
+            // Verify the shared bucket capacity directly, bypassing the
+            // per-thread cache so the test does not depend on cache constants.
+            const int packets = 64;
+            const int requestSize = 32768 + 64;
+            var pool = CreatePool();
+            var buffers = new byte[packets][];
+            for (var i = 0; i < packets; i++)
+                buffers[i] = pool.Rent(requestSize);
+
+            for (var i = 0; i < packets; i++)
+                Assert.IsTrue(pool.TryReturnToShared(buffers[i]), $"buffer {i} was rejected by the shared bucket");
+
+            Assert.AreEqual(packets, pool.GetSharedBufferCount(requestSize));
+        }
+
+        [TestMethod]
         public void A_peer_window_of_data_packets_returned_on_another_thread_is_reused()
         {
             // The send path: the sender rents a wire buffer per packet, the
             // send pump returns it on another thread. 64 packets of 32 KiB
             // data fill OpenSSH's 2 MiB window.
             const int packets = 64;
+            const int requestSize = 32768 + 64;
             var pool = CreatePool();
             var rented = new HashSet<byte[]>();
             for (var i = 0; i < packets; i++)
             {
-                rented.Add(pool.Rent(32768 + 64));
+                rented.Add(pool.Rent(requestSize));
             }
 
             var pump = new Thread(() =>
@@ -107,17 +128,48 @@ namespace FxSsh.Tests.Wire
             pump.Start();
             pump.Join();
 
-            var reused = 0;
-            for (var i = 0; i < packets; i++)
-            {
-                if (rented.Contains(pool.Rent(32768 + 64)))
-                {
-                    reused++;
-                }
-            }
+            // The returning thread's cache may keep at most this many buffers;
+            // the rest must be available through the shared bucket. Use a
+            // fresh thread for the rent phase so the test thread's own cache
+            // cannot influence the result.
+            var maxCached = SshArrayPool.MaxThreadCacheCount(requestSize);
+            Assert.IsTrue(
+                pool.GetSharedBufferCount(requestSize) >= packets - maxCached,
+                $"shared bucket only kept {pool.GetSharedBufferCount(requestSize)} of {packets} buffers");
 
-            // All but the few the returning thread keeps in its own cache.
-            Assert.IsTrue(reused >= packets - 4, $"only {reused} of {packets} buffers were reused");
+            var reused = 0;
+            var rent = new Thread(() =>
+            {
+                for (var i = 0; i < packets; i++)
+                {
+                    if (rented.Contains(pool.Rent(requestSize)))
+                        reused++;
+                }
+            });
+            rent.Start();
+            rent.Join();
+
+            Assert.IsTrue(
+                reused >= packets - maxCached,
+                $"only {reused} of {packets} buffers were reused (maxCached={maxCached})");
+        }
+
+        [TestMethod]
+        public void PooledBuffer_clear_on_dispose_zeroes_used_range_before_returning()
+        {
+            var pool = SshBuffers.Packets;
+            var buffer = pool.Rent(128);
+            buffer.AsSpan().Fill(0xAB);
+
+            var pooled = new Session.PooledBuffer(buffer, 64, clearOnDispose: true);
+            pooled.Dispose();
+
+            var reused = pool.Rent(128);
+            Assert.AreSame(buffer, reused);
+            for (var i = 0; i < 64; i++)
+                Assert.AreEqual(0, reused[i], $"byte {i} was not cleared");
+            Assert.AreEqual(0xAB, reused[64], "bytes outside the used range must not be cleared");
+            pool.Return(reused);
         }
 
         [TestMethod]

@@ -99,12 +99,14 @@ namespace FxSsh
         private long _bufferedOutboundBytes;
 
         // The pooled payload buffer backing the message currently being
-        // dispatched. The AEAD and ETM receive paths hand their rental over
-        // instead of returning it when ReceiveMessageAsync returns, because
+        // dispatched. The AEAD, ETM and regular receive paths hand their rental
+        // over instead of returning it when ReceiveMessageAsync returns, because
         // ChannelDataMessage.Data and Message.RawBytes are zero-copy slices
         // into it. It is released only after HandleMessageCore has copied the
         // bytes - the pool has a cross-thread shared fallback, so returning
         // earlier would let another thread rent and overwrite the packet.
+        // These buffers held decrypted plaintext, so they clear their used range
+        // before returning to the shared pool.
         private PooledBuffer _dispatchBuffer;
 
         private CancellationTokenSource _sessionCts;
@@ -754,17 +756,20 @@ namespace FxSsh
         /// pumps. Unlike the old ref struct (which could only live on the
         /// stack), this one is stored inside <see cref="_sendChannel"/> and
         /// <see cref="Pipe"/>-backed reads, so it must be a plain struct.
-        /// Dispose returns the rental to the pool.
+        /// Dispose returns the rental to the pool, optionally clearing the
+        /// used range first for buffers that held decrypted plaintext.
         /// </summary>
-        private struct PooledBuffer : IDisposable
+        internal struct PooledBuffer : IDisposable
         {
             private byte[] _buffer;
             private readonly int _length;
+            private readonly bool _clearOnDispose;
 
-            public PooledBuffer(byte[] buffer, int length)
+            public PooledBuffer(byte[] buffer, int length, bool clearOnDispose = false)
             {
                 _buffer = buffer;
                 _length = length;
+                _clearOnDispose = clearOnDispose;
             }
 
             public int Length => _length;
@@ -778,6 +783,8 @@ namespace FxSsh
             {
                 if (_buffer != null)
                 {
+                    if (_clearOnDispose)
+                        System.Array.Clear(_buffer, 0, _length);
                     SshBuffers.Packets.Return(_buffer);
                     _buffer = null!;
                 }
@@ -969,7 +976,7 @@ namespace FxSsh
                     // dispatched, so no other thread can recycle it.
                     if (_algorithms.ClientCompression.IsIdentity)
                     {
-                        _dispatchBuffer = new PooledBuffer(plaintext, packetLength);
+                        _dispatchBuffer = new PooledBuffer(plaintext, packetLength, clearOnDispose: true);
                         handedOff = true;
                         return LoadMessage(data.Span[0], data, packetLength);
                     }
@@ -986,7 +993,10 @@ namespace FxSsh
                 finally
                 {
                     if (!handedOff)
+                    {
+                        Array.Clear(plaintext, 0, packetLength);
                         SshBuffers.Packets.Return(plaintext);
+                    }
                 }
             }
 
@@ -1035,7 +1045,7 @@ namespace FxSsh
                     // Ownership is released after dispatch (see _dispatchBuffer).
                     if (_algorithms.ClientCompression.IsIdentity)
                     {
-                        _dispatchBuffer = cipher;
+                        _dispatchBuffer = new PooledBuffer(cipher.Array, cipher.Length, clearOnDispose: true);
                         handedOff = true;
                         return LoadMessage(data.Span[0], data, packetLength);
                     }
@@ -1047,7 +1057,10 @@ namespace FxSsh
                 finally
                 {
                     if (!handedOff)
+                    {
+                        Array.Clear(cipher.Array, 0, cipher.Length);
                         cipher.Dispose();
+                    }
                 }
             }
 
@@ -1108,14 +1121,17 @@ namespace FxSsh
                 }
 
                 var payload = whole.AsMemory(5, dataLengthNonEtm);
-                _dispatchBuffer = new PooledBuffer(whole, wholeLength);
+                _dispatchBuffer = new PooledBuffer(whole, wholeLength, clearOnDispose: true);
                 wholeHandedOff = true;
                 return LoadMessage(payload.Span[0], payload, packetLengthNonEtm);
             }
             finally
             {
                 if (!wholeHandedOff)
+                {
+                    Array.Clear(whole, 0, wholeLength);
                     SshBuffers.Packets.Return(whole);
+                }
             }
         }
 
