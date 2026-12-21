@@ -1073,37 +1073,69 @@ namespace FxSsh
             var dataLengthNonEtm = ValidatePayloadLength(paddingLengthNonEtm, packetLengthNonEtm);
             var bytesToRead = packetLengthNonEtm - blockSize + 4;
 
-            using var followingBlocks = await ReadFromPipeAsync(bytesToRead, token);
-            if (followingBlocks.Length == 0 && bytesToRead > 0) return null;
-            if (useAlg && followingBlocks.Length > 0)
-                _algorithms.ClientEncryption.Transform(followingBlocks.Array, bytesToRead, followingBlocks.Array);
-
-            var dataNonEtm = new byte[dataLengthNonEtm];
-            var fromFirst = Math.Min(dataLengthNonEtm, blockSize - 5);
-            if (fromFirst > 0)
-                rawFirst.Span.Slice(5, fromFirst).CopyTo(dataNonEtm);
-            if (bytesToRead > 0)
-                followingBlocks.Span.Slice(0, dataLengthNonEtm - fromFirst).CopyTo(dataNonEtm.AsSpan(fromFirst));
-
-            if (useAlg)
+            // Assemble the whole packet (packet_length onwards) in one pooled
+            // buffer and decrypt the remaining blocks in place. The MAC then
+            // covers one contiguous span and, with none-compression, the
+            // payload is handed to LoadMessage as a slice of that buffer, so
+            // nothing is allocated or copied out per packet. Ownership is
+            // released after dispatch (see _dispatchBuffer), as in the ETM
+            // and AEAD branches above.
+            var wholeLength = 4 + packetLengthNonEtm;
+            var whole = SshBuffers.Packets.Rent(wholeLength);
+            var wholeHandedOff = false;
+            try
             {
-                // clientMacBuf is disposed after the SequenceEqual comparison,
-                // before we re-read the cipher for Decompress.
-                using var clientMacBuf = await ReadFromPipeAsync(_algorithms.ClientHmac.DigestLength, token);
-                if (clientMacBuf.Length == 0) return null;
-                if (!VerifyHmac(_algorithms.ClientHmac, rawFirst.ReadOnlySpan, followingBlocks.ReadOnlySpan, _inboundPacketSequence, clientMacBuf.Span))
+                rawFirst.Span.Slice(0, blockSize).CopyTo(whole);
+                if (!await ReadFromPipeIntoAsync(whole.AsMemory(blockSize, bytesToRead), token))
+                    return null;
+                if (useAlg && bytesToRead > 0)
+                    _algorithms.ClientEncryption.Transform(whole, blockSize, bytesToRead, whole, blockSize);
+
+                if (useAlg)
                 {
-                    throw new SshConnectionException("Invalid MAC", DisconnectReason.MacError);
+                    using var clientMacBuf = await ReadFromPipeAsync(_algorithms.ClientHmac.DigestLength, token);
+                    if (clientMacBuf.Length == 0) return null;
+                    if (!VerifyHmac(_algorithms.ClientHmac, whole.AsSpan(0, wholeLength), default, _inboundPacketSequence, clientMacBuf.Span))
+                    {
+                        throw new SshConnectionException("Invalid MAC", DisconnectReason.MacError);
+                    }
+
+                    if (!_algorithms.ClientCompression.IsIdentity)
+                    {
+                        var inflated = _algorithms.ClientCompression.Decompress(whole.AsMemory(5, dataLengthNonEtm)).ToArray();
+                        return LoadMessage(inflated[0], inflated, packetLengthNonEtm);
+                    }
                 }
 
-                // none-compression is the identity: dataNonEtm is already the
-                // plaintext payload, so skip the ToArray() round-trip copy.
-                if (!_algorithms.ClientCompression.IsIdentity)
-                    dataNonEtm = _algorithms.ClientCompression.Decompress(dataNonEtm).ToArray();
+                var payload = whole.AsMemory(5, dataLengthNonEtm);
+                _dispatchBuffer = new PooledBuffer(whole, wholeLength);
+                wholeHandedOff = true;
+                return LoadMessage(payload.Span[0], payload, packetLengthNonEtm);
             }
+            finally
+            {
+                if (!wholeHandedOff)
+                    SshBuffers.Packets.Return(whole);
+            }
+        }
 
-            var typeNumber = dataNonEtm[0];
-            return LoadMessage(typeNumber, dataNonEtm, packetLengthNonEtm);
+        /// <summary>
+        /// Reads exactly <paramref name="destination"/>'s length from the
+        /// receive pipe straight into it, without an intermediate rental.
+        /// Returns false when the stream ends first.
+        /// </summary>
+        private async ValueTask<bool> ReadFromPipeIntoAsync(Memory<byte> destination, CancellationToken token)
+        {
+            if (destination.Length == 0)
+                return true;
+
+            var result = await _receivePipe.Reader.ReadAtLeastAsync(destination.Length, token);
+            if (result.IsCanceled || (result.IsCompleted && result.Buffer.Length < destination.Length))
+                return false;
+
+            result.Buffer.Slice(0, destination.Length).CopyTo(destination.Span);
+            _receivePipe.Reader.AdvanceTo(result.Buffer.GetPosition(destination.Length));
+            return true;
         }
 
         /// <summary>
