@@ -41,7 +41,13 @@ namespace FxSsh
         private const int TlsStackCapacity = 16;         // per-thread per-bucket cache
         private const int TlsCacheByteLimit = 256 * 1024; // total per-thread cached bytes
         private const int SharedStackCapacity = 1024;    // per-bucket shared entry cap
-        private const int SharedBucketByteLimit = 2 * 1024 * 1024; // per-bucket shared byte cap
+        // Per-bucket shared byte cap. A sender may queue a whole peer window
+        // of wire buffers before the send pump (another thread) returns any:
+        // OpenSSH's 2 MiB window is 64 maximum-size (32 KiB) data packets,
+        // each framed into a 64 KiB bucket buffer, i.e. 4 MiB. A lower cap
+        // drops part of every such burst on return, and the next burst
+        // allocates it again.
+        private const int SharedBucketByteLimit = 4 * 1024 * 1024;
 
         [ThreadStatic]
         private static Stack<byte[]>[] t_tlsStacks;

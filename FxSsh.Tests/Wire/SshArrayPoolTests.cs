@@ -1,4 +1,6 @@
 ﻿using System;
+using System.Collections.Generic;
+using System.Threading;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace FxSsh.Tests.Wire
@@ -79,6 +81,43 @@ namespace FxSsh.Tests.Wire
 
             var next = pool.Rent(16);
             Assert.AreNotSame(legitimate, next);
+        }
+
+        [TestMethod]
+        public void A_peer_window_of_data_packets_returned_on_another_thread_is_reused()
+        {
+            // The send path: the sender rents a wire buffer per packet, the
+            // send pump returns it on another thread. 64 packets of 32 KiB
+            // data fill OpenSSH's 2 MiB window.
+            const int packets = 64;
+            var pool = CreatePool();
+            var rented = new HashSet<byte[]>();
+            for (var i = 0; i < packets; i++)
+            {
+                rented.Add(pool.Rent(32768 + 64));
+            }
+
+            var pump = new Thread(() =>
+            {
+                foreach (var buffer in rented)
+                {
+                    pool.Return(buffer);
+                }
+            });
+            pump.Start();
+            pump.Join();
+
+            var reused = 0;
+            for (var i = 0; i < packets; i++)
+            {
+                if (rented.Contains(pool.Rent(32768 + 64)))
+                {
+                    reused++;
+                }
+            }
+
+            // All but the few the returning thread keeps in its own cache.
+            Assert.IsTrue(reused >= packets - 4, $"only {reused} of {packets} buffers were reused");
         }
 
         [TestMethod]
