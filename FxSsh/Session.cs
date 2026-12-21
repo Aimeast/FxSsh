@@ -74,7 +74,20 @@ namespace FxSsh
         // so thousands of sessions do not consume a thread each - the
         // ConnectionService.MessageLoop and the per-session pumps are all
         // async tasks that park on the pipe/channel instead.
-        private readonly Pipe _receivePipe = new();
+        //
+        // The pipe hands out 64 KB segments so the receive pump can ask the
+        // socket for a full channel packet at a time; the default 4 KB segment
+        // caps every socket read at 4 KB, which costs several reads (and
+        // wake-ups) per 32 KB packet. The pause threshold is raised with it so
+        // the pump is not parked after a single read, and stays well above
+        // MaximumPacketLength, which ReadAtLeastAsync must be able to buffer.
+        private const int ReceiveSegmentSize = 64 * 1024;
+        private const int ReceiveReadSize = 32 * 1024;
+        private readonly Pipe _receivePipe = new(new PipeOptions(
+            minimumSegmentSize: ReceiveSegmentSize,
+            pauseWriterThreshold: 4 * ReceiveSegmentSize,
+            resumeWriterThreshold: 2 * ReceiveSegmentSize,
+            useSynchronizationContext: false));
 
         // Outbound frames are bounded by one session-wide byte budget that is
         // shared with the per-channel send backlogs (see SessionLimits). A
@@ -512,7 +525,7 @@ namespace FxSsh
             {
                 while (!token.IsCancellationRequested)
                 {
-                    var memory = _receivePipe.Writer.GetMemory(1024);
+                    var memory = _receivePipe.Writer.GetMemory(ReceiveReadSize);
                     var socket = _socket;
                     if (socket is null) break; // torn down by DisconnectAsync
                     var bytesRead = await socket.ReceiveAsync(memory, SocketFlags.None, token);
