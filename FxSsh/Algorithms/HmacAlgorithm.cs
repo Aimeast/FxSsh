@@ -29,7 +29,7 @@ namespace FxSsh.Algorithms
 
         // Dispatch token: which static HashData to invoke. Avoids re-testing
         // the runtime type on every per-packet MAC.
-        private readonly byte _kind; // 0 = HMACSHA256, 1 = HMACSHA512, 2 = fallback
+        private readonly byte _kind; // 0 = HMACSHA256, 1 = HMACSHA512, 2 = HMACSHA1, 3 = fallback
 
         /// <summary>
         /// Subclassing hook for plugin MAC algorithms implemented outside the
@@ -71,7 +71,8 @@ namespace FxSsh.Algorithms
             _digestLength = _algorithm.HashSize >> 3;
             _kind = algorithm is HMACSHA256 ? (byte)0
                 : algorithm is HMACSHA512 ? (byte)1
-                : (byte)2;
+                : algorithm is HMACSHA1 ? (byte)2
+                : (byte)3;
         }
 
         /// <summary>
@@ -135,7 +136,7 @@ namespace FxSsh.Algorithms
 
         // Core MAC: concat seq || a || b into a pooled buffer and invoke the
         // stateless HMAC.HashData once. The concat is unavoidable because
-        // HMACSHA256/512.HashData takes a single contiguous source - .NET
+        // HMACSHA1/256/512.HashData takes a single contiguous source - .NET
         // offers no streaming HMAC Span API. The pooled rental is returned
         // in finally, so the hot path's only heap traffic is one rent + one
         // return (ArrayPool bookkeeping, not GC pressure).
@@ -154,12 +155,15 @@ namespace FxSsh.Algorithms
                 case 1: // HMACSHA512
                     HashConcat(seq, a, b, dest, (key, source, d) => HMACSHA512.HashData(key, source, d));
                     break;
+                case 2: // HMACSHA1 (hmac-sha1, hmac-sha1-etm@openssh.com)
+                    HashConcat(seq, a, b, dest, (key, source, d) => HMACSHA1.HashData(key, source, d));
+                    break;
                 default:
                     // Fallback: streaming KeyedHashAlgorithm API (no Span
                     // overload exists for arbitrary KeyedHashAlgorithm). Used
-                    // only by hypothetical non-SHA2 keyed hashes - none exist
-                    // in the SSH algorithm registry today, but keeps the type
-                    // honest. Retains the pre-Span allocations.
+                    // only by keyed hashes other than HMAC-SHA1/SHA2 - none
+                    // exist in the SSH algorithm registry today, but keeps the
+                    // type honest. Retains the pre-Span allocations.
                     _algorithm.Initialize();
                     _algorithm.TransformBlock(seq.ToArray(), 0, 4, null, 0);
                     if (!a.IsEmpty)

@@ -69,6 +69,30 @@ namespace FxSsh.Tests.Crypto
         }
 
         [TestMethod]
+        [DataRow(16)]
+        [DataRow(4096)]
+        public void Mac_matches_the_platform_reference_for_sha1(int length)
+        {
+            // Both the stack path (small packets) and the pooled path.
+            var a = new byte[] { 0x00, 0x00, 0x10, 0x00 };
+            var b = new byte[length];
+            for (var i = 0; i < b.Length; i++)
+            {
+                b[i] = (byte)(i * 7);
+            }
+
+            var key = new byte[20];
+            Array.Copy(Key, key, key.Length);
+            var hmac = new HmacAlgorithm(new HMACSHA1(), 160, (byte[])key.Clone());
+
+            var expected = HMACSHA1.HashData(key, Concat(Seq(0x01020304), a, b));
+            var actual = hmac.ComputeHash(a, b, 0x01020304);
+
+            CollectionAssert.AreEqual(expected, actual);
+            Assert.AreEqual(20, hmac.DigestLength);
+        }
+
+        [TestMethod]
         public void Single_input_overload_prepends_a_zero_sequence()
         {
             var hmac = new HmacAlgorithm(new HMACSHA256(), 256, (byte[])Key.Clone());
@@ -115,7 +139,7 @@ namespace FxSsh.Tests.Crypto
         }
 
         [TestMethod]
-        public void Non_sha2_keyed_hash_uses_the_streaming_fallback()
+        public void Other_keyed_hash_uses_the_streaming_fallback()
         {
             var a = new byte[] { 0x0A, 0x0B };
             var hmac = new HmacAlgorithm(new HMACMD5(), 128, new byte[16]);
