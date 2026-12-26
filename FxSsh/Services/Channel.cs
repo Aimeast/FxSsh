@@ -303,7 +303,7 @@ namespace FxSsh.Services
             {
                 lock (_windowLocker)
                 {
-                    if (_forceClosed)
+                    if (_forceClosed || ServerClosed || _pendingClose != null)
                         throw new ObjectDisposedException(nameof(Channel));
 
                     if (PendingConfirmation)
@@ -589,7 +589,7 @@ namespace FxSsh.Services
             {
                 lock (_windowLocker)
                 {
-                    if (_forceClosed || ServerMarkedEof)
+                    if (_forceClosed || ServerClosed || ServerMarkedEof || _pendingClose != null)
                         return;
 
                     if (PendingConfirmation || _pendingSends.Count > 0)

@@ -187,6 +187,36 @@ namespace FxSsh.Tests.Services
             Assert.IsTrue(channel.IsForceClosed);
         }
 
+        /// <summary>RFC 4254 section 5.3: CLOSE is the last message a party sends on a channel.</summary>
+        [TestMethod]
+        public async Task Nothing_is_sent_on_a_channel_after_its_close()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            var channel = new SessionChannel(_connection, 1, 1000, 32768, 1000);
+
+            channel.SendClose();
+            channel.SendEof();
+            try { channel.SendData(new byte[10]); } catch (ObjectDisposedException) { }
+            _session.SendMessage(new ChannelSuccessMessage { RecipientChannel = 1 }); // end marker
+
+            Assert.AreEqual(ChannelCloseMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+            Assert.AreEqual(ChannelSuccessMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        [TestMethod]
+        public void SendData_throws_after_a_deferred_close()
+        {
+            var pre = new PendingChannel(_connection, 1000);
+            pre.SendClose();
+            Assert.ThrowsExactly<ObjectDisposedException>(() => pre.SendData(new byte[10]));
+
+            var post = new PendingChannel(_connection, 1001);
+            post.SendData(new byte[150]);
+            post.OnConfirmed(2, 100, 32768);
+            post.SendClose();
+            Assert.ThrowsExactly<ObjectDisposedException>(() => post.SendData(new byte[10]));
+        }
+
         [TestMethod]
         public void ForceClose_isolates_a_throwing_handler_and_still_unregisters_the_channel()
         {
