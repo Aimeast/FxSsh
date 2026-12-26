@@ -1703,6 +1703,7 @@ namespace FxSsh
                 case NewKeysMessage m: HandleMessage(m); break;
                 case ExtInfoMessage m: HandleMessage(m); break;
                 case UnimplementedMessage m: HandleMessage(m); break;
+                case DebugMessage: break;
                 case GlobalRequestMessage m: HandleMessage(m); break;
                 case RequestSuccessMessage m: HandleMessage(m); break;
                 case RequestFailureMessage m: HandleMessage(m); break;

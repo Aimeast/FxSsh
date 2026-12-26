@@ -31,6 +31,7 @@ namespace FxSsh.Messages
             [DisconnectMessage.MessageNumber] = () => new DisconnectMessage(),
             [ShouldIgnoreMessage.MessageNumber] = () => new ShouldIgnoreMessage(),
             [UnimplementedMessage.MessageNumber] = () => new UnimplementedMessage(),
+            [DebugMessage.MessageNumber] = () => new DebugMessage(),
             [ServiceRequestMessage.MessageNumber] = () => new ServiceRequestMessage(),
             [ExtInfoMessage.MessageNumber] = () => new ExtInfoMessage(),
             [KeyExchangeInitMessage.MessageNumber] = () => new KeyExchangeInitMessage(),

@@ -420,6 +420,30 @@ namespace FxSsh.Tests.Services
             }
         }
 
+        /// <summary>RFC 4253 section 11.3: every implementation must understand DEBUG, though it may ignore it.</summary>
+        [TestMethod]
+        public async Task Debug_message_is_not_answered_as_unimplemented()
+        {
+            var (client, server) = CreateSocketPair();
+            using (client)
+            using (server)
+            {
+                var session = new Session(server, new Dictionary<string, string>(), "SSH-2.0-X");
+                using var peer = await PlaintextPeer.StartAsync(session, client);
+                await peer.SendVersionAsync();
+
+                await peer.SendPayloadAsync([4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                await peer.SendPayloadAsync([200]); // unknown type, sequence number 1
+
+                byte[] payload;
+                do
+                    payload = await peer.ReadPayloadAsync();
+                while (payload[0] == 20); // the server's KEXINIT
+
+                CollectionAssert.AreEqual(new byte[] { 3, 0, 0, 0, 1 }, payload);
+            }
+        }
+
         [TestMethod]
         public async Task Without_an_inactivity_timeout_an_idle_session_stays_connected()
         {
