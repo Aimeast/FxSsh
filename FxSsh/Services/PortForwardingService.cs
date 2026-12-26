@@ -42,6 +42,12 @@ namespace FxSsh.Services
         /// <summary>Bound port the listener actually used (RFC 4254: when the requested port is 0, the OS-assigned port).</summary>
         public uint BoundPort { get; private set; }
 
+        /// <summary>
+        /// How long a TCP client may stop reading before the bridge gives up
+        /// on delivering the rest of the data of a channel the peer closed.
+        /// </summary>
+        internal TimeSpan CloseDrainTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
         /// <summary>Raised (best-effort) when a forwarded channel is torn down because the peer closed it or the listener stopped.</summary>
         public event EventHandler<Channel> ForwardedChannelClosed;
 
@@ -198,7 +204,7 @@ namespace FxSsh.Services
                 {
                     // Overload abort: tell the peer the channel is gone
                     // instead of leaving it half-open until session teardown.
-                    _ = CloseChannelAsync(channel);
+                    _ = CloseChannelAsync(channel, 1);
                 }
             }
 
@@ -302,44 +308,67 @@ namespace FxSsh.Services
                     pendingSend = EnqueueAfterAsync(pendingSend, owned, length);
             };
 
-            channel.CloseReceived += (_, _) =>
-            {
-                // Stop accepting new channel data only after every byte that
-                // was already accepted from SSH has been enqueued; the send
-                // pump then drains the queue before the socket is shut down,
-                // so the tail of the forwarded stream is never truncated.
-                Task pending;
-                lock (sendLocker)
-                    pending = pendingSend;
-
-                _ = CompleteAfterAsync(pending);
-            };
-
-            channel.EofReceived += (_, _) =>
-            {
-                Task pending;
-                lock (sendLocker)
-                    pending = pendingSend;
-
-                _ = CompleteAfterAsync(pending);
-            };
+            var sentBytes = 0L;
 
             async Task PumpToSocketAsync()
             {
-                await SendLoopAsync(sendQueue, socket).ConfigureAwait(false);
-
-                // Pass the end of the peer's data on as a FIN. The client may
-                // still be sending, so the other direction stays open.
-                try { socket.Shutdown(SocketShutdown.Send); } catch { }
+                if (await SendLoopAsync(sendQueue, socket,
+                    sent => Interlocked.Add(ref sentBytes, sent)).ConfigureAwait(false))
+                {
+                    // Pass the end of the peer's data on as a FIN. The client
+                    // may still be sending, so the other direction stays open.
+                    try { socket.Shutdown(SocketShutdown.Send); } catch { }
+                }
+                else
+                {
+                    // The socket is unusable; closing it ends the other pump.
+                    CloseBridge();
+                }
             }
 
             var sendTask = PumpToSocketAsync();
+
+            // Stop accepting new channel data only after every byte that was
+            // already accepted from SSH has been enqueued; the send pump then
+            // drains the queue, so the tail of the forwarded stream is never
+            // truncated.
+            Task EndOfPeerDataAsync()
+            {
+                Task pending;
+                lock (sendLocker)
+                    pending = pendingSend;
+
+                return CompleteAfterAsync(pending);
+            }
+
+            async Task CloseAfterDrainAsync()
+            {
+                _ = EndOfPeerDataAsync();
+
+                // A slow client still gets everything, but one that has
+                // stopped reading must not hold back our own CLOSE.
+                long previous;
+                do
+                {
+                    previous = Interlocked.Read(ref sentBytes);
+                    await sendTask.WaitAsync(CloseDrainTimeout)
+                        .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                }
+                while (!sendTask.IsCompleted && Interlocked.Read(ref sentBytes) != previous);
+
+                CloseBridge();
+            }
+
+            // EOF ends one direction only; CLOSE ends both.
+            channel.EofReceived += (_, _) => _ = EndOfPeerDataAsync();
+            channel.CloseReceived += (_, _) => _ = CloseAfterDrainAsync();
 
             // Socket -> channel pump. The receive buffer is rented from the
             // SSH packet pool and returned once the pump ends, so a server
             // with thousands of forwarded bridges does not hold thousands of
             // dedicated 32 KiB heap arrays.
             const int ReadBufferSize = 1024 * 32;
+            var clientFinished = false;
             var buf = SshBuffers.Packets.Rent(ReadBufferSize);
             try
             {
@@ -356,7 +385,11 @@ namespace FxSsh.Services
                     catch (SocketException) { break; }
                     catch (ObjectDisposedException) { break; }
 
-                    if (n <= 0) break;
+                    if (n <= 0)
+                    {
+                        clientFinished = true;
+                        break;
+                    }
                     if (Log.IsEnabled(LogLevel.Trace))
                         Log.Trace($"Forwarding {n} bytes socket -> channel {channel.ServerChannelId}.");
                     await channel.SendDataAsync(buf.AsMemory(0, n));
@@ -368,46 +401,34 @@ namespace FxSsh.Services
             finally
             {
                 SshBuffers.Packets.Return(buf);
-                // No more channel->socket data: wait for every accepted chunk
-                // to be enqueued, then let the send pump drain the queue
-                // (bounded wait; closing the socket below unblocks a stuck
-                // SendAsync) before closing the TCP side and telling the peer
-                // this direction is finished.
-                Task pending;
-                lock (sendLocker)
-                    pending = pendingSend;
 
-                try { await CompleteAfterAsync(pending).WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false); } catch { }
-                try { await sendTask.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false); } catch { }
-
-                if (Volatile.Read(ref bridgeClosed) == 0)
+                if (clientFinished)
                 {
-                    try
-                    {
-                        await channel.SendEofAsync().WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // The peer window or send gate stayed blocked; closing
-                        // the socket below still ends the bridge.
-                    }
+                    // The client has only finished sending. Tell the peer, then
+                    // keep relaying the peer's data until it finishes as well;
+                    // a force-closed channel or a dead socket ends the wait.
+                    try { await channel.SendEofAsync().ConfigureAwait(false); } catch { }
+                    await sendTask.ConfigureAwait(false);
                 }
-                try { socket.Shutdown(SocketShutdown.Both); } catch { }
-                try { socket.Close(); } catch { }
+
+                CloseBridge();
+                await sendTask.ConfigureAwait(false);
 
                 lock (_bridgeLocker)
                     _bridges.Remove((channel, socket));
+
+                await CloseChannelAsync(channel).ConfigureAwait(false);
 
                 Log.Debug($"Bridge closed: channel {channel.ServerChannelId}.");
                 ForwardedChannelClosed?.Invoke(this, channel);
             }
         }
 
-        private static async Task CloseChannelAsync(Channel channel)
+        private static async Task CloseChannelAsync(Channel channel, uint? exitCode = null)
         {
             try
             {
-                await channel.SendCloseAsync(1).WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+                await channel.SendCloseAsync(exitCode).WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
             }
             catch { }
         }
@@ -421,7 +442,9 @@ namespace FxSsh.Services
         /// still-queued rental so nothing leaks out of the pool. Completed
         /// writers are signalled so a producer cannot wait forever.
         /// </summary>
-        private async Task SendLoopAsync(System.Threading.Channels.Channel<ChannelDataLease> sendQueue, Socket socket)
+        /// <returns>True when the queue was completed and every byte was sent.</returns>
+        private async Task<bool> SendLoopAsync(System.Threading.Channels.Channel<ChannelDataLease> sendQueue,
+            Socket socket, Action<int> onSent)
         {
             try
             {
@@ -432,9 +455,6 @@ namespace FxSsh.Services
                         try
                         {
                             var memory = lease.Memory;
-                            if (memory.Length == 0 || !socket.Connected)
-                                continue;
-
                             // SendAsync may accept fewer bytes than requested;
                             // a partial write must not silently truncate the
                             // forwarded stream.
@@ -445,6 +465,7 @@ namespace FxSsh.Services
                                 if (sent <= 0)
                                     throw new SocketException((int)SocketError.ConnectionReset);
                                 offset += sent;
+                                onSent(sent);
                             }
                         }
                         catch
@@ -454,15 +475,17 @@ namespace FxSsh.Services
                             // remaining queue. Without this inner catch a
                             // failure would kill the whole pump and strand the
                             // queued rentals.
-                            break;
+                            return false;
                         }
                     }
                 }
+
+                return true;
             }
-            catch (OperationCanceledException) { }
             catch (Exception)
             {
                 // ReadAllAsync failed (socket closed/canceled); drain below.
+                return false;
             }
             finally
             {
@@ -479,9 +502,8 @@ namespace FxSsh.Services
         }
 
         /// <summary>
-        /// Stops the listener and closes every bridged TCP socket. The SSH
-        /// side of each forwarded channel is left to be torn down by the peer
-        /// or by session teardown.
+        /// Stops the listener and closes every bridged TCP socket. Each bridge
+        /// then closes its channel as it unwinds.
         /// </summary>
         public void Dispose()
         {
@@ -500,7 +522,7 @@ namespace FxSsh.Services
                 foreach (var (channel, socket) in _bridges.ToArray())
                 {
                     try { socket.Close(); } catch { }
-                    // channel is torn down by the peer or CloseService; do not ForceClose here.
+                    // The bridge sends CLOSE as it unwinds; do not ForceClose here.
                 }
                 _bridges.Clear();
             }

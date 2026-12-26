@@ -428,6 +428,49 @@ namespace FxSsh.IntegrationTests.Integration
             }
         }
 
+        /// <summary>RFC 4254 section 5.3: after an EOF, data may still flow in the other direction.</summary>
+        [IntegrationTestMethod]
+        public async Task Remote_forward_propagates_a_half_closed_stream()
+        {
+            IntegrationGuard.RequireSshClient();
+            await using var server = await TestSshServer.StartAsync();
+            await using var echo = EchoServer.Start();
+            var key = OpenSshClient.GenerateKeyPair(_tempDir);
+            server.AcceptedFingerprints.Add("*");
+
+            var remotePort = GetFreePort();
+            var ssh = OpenSshClient.StartSsh(
+                $"{OpenSshClient.CommonOptions(server.Port, key)} -o BatchMode=yes -N " +
+                $"-R 127.0.0.1:{remotePort}:127.0.0.1:{echo.Port} {OpenSshClient.Target(TestSshServer.Username)}");
+
+            var sshError = ssh.StandardError.ReadToEndAsync();
+
+            try
+            {
+                using var socket = await ConnectWithRetryAsync(remotePort, TimeSpan.FromSeconds(20));
+                var payload = RepeatingPattern(256 * 1024);
+                var sent = 0;
+                while (sent < payload.Length)
+                    sent += await socket.SendAsync(payload.AsMemory(sent), SocketFlags.None);
+
+                socket.Shutdown(SocketShutdown.Send);
+
+                // The echo ends only after the target has seen our EOF.
+                using var received = new MemoryStream();
+                var buffer = new byte[32 * 1024];
+                int read;
+                while ((read = await socket.ReceiveAsync(buffer, SocketFlags.None).WaitAsync(TimeSpan.FromSeconds(30))) > 0)
+                    received.Write(buffer, 0, read);
+
+                AssertPayload(received.ToArray(), payload);
+            }
+            finally
+            {
+                try { ssh.Kill(entireProcessTree: true); } catch { }
+                try { await sshError.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+            }
+        }
+
         [IntegrationTestMethod]
         public async Task Local_forward_propagates_a_half_closed_stream()
         {

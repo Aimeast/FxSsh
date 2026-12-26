@@ -265,10 +265,15 @@ namespace FxSsh.Tests.Services
 
             client.Shutdown(SocketShutdown.Both);
             client.Close();
+            await WaitUntilAsync(() => forwarded.ServerMarkedEof, "bridge must send EOF on the channel");
+
+            // A closed client looks like a half-closed one until the peer has
+            // finished too, so the bridge waits for the peer's answer.
+            forwarded.OnEof();
             var closedChannel = await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             Assert.AreSame(forwarded, closedChannel);
-            Assert.IsTrue(forwarded.ServerMarkedEof, "bridge must send EOF on the channel");
+            Assert.IsTrue(forwarded.ServerClosed, "bridge must close the channel");
             service.Dispose();
         }
 
@@ -360,6 +365,129 @@ namespace FxSsh.Tests.Services
                     await client.SendAsync(new byte[] { 4 }, SocketFlags.None);
                     await WaitUntilAsync(() => forwarded.ClientWindowSize < window, "client data was not forwarded after the peer's EOF");
                 }
+            }
+        }
+
+        /// <summary>RFC 4254 section 5.3: after an EOF, data may still flow in the other direction.</summary>
+        [TestMethod]
+        public async Task Peer_data_still_reaches_a_half_closed_tcp_client()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            using (client)
+            {
+                await client.SendAsync(new byte[] { 1 }, SocketFlags.None);
+                client.Shutdown(SocketShutdown.Send);
+                await WaitUntilAsync(() => forwarded.ServerMarkedEof, "the client's FIN was not forwarded as EOF");
+
+                await Task.Delay(300);
+                forwarded.OnData(new byte[] { 7, 8, 9 });
+                forwarded.OnEof();
+
+                CollectionAssert.AreEqual(new byte[] { 7, 8, 9 }, await ReadToEndAsync(client));
+            }
+        }
+
+        /// <summary>RFC 4254 section 5.3: either party ends a finished channel with CLOSE.</summary>
+        [TestMethod]
+        public async Task Channel_is_closed_once_both_directions_have_ended()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            using (client)
+            {
+                client.Shutdown(SocketShutdown.Send);
+                forwarded.OnEof();
+
+                await WaitUntilAsync(() => forwarded.ServerClosed, "the finished channel was never closed");
+            }
+        }
+
+        /// <summary>RFC 4254 section 5.3: a received CLOSE must be answered with a CLOSE.</summary>
+        [TestMethod]
+        public async Task Peer_close_is_answered_and_closes_the_tcp_client()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            using (client)
+            {
+                forwarded.OnData(new byte[] { 1, 2, 3 });
+                forwarded.OnClose();
+
+                CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, await ReadToEndAsync(client));
+                await WaitUntilAsync(() => forwarded.IsForceClosed, "the peer's CLOSE was never answered");
+            }
+        }
+
+        [TestMethod]
+        public async Task Peer_close_unblocks_and_answers_even_when_tcp_client_stops_reading()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            using (client)
+            {
+                service.CloseDrainTimeout = TimeSpan.FromMilliseconds(300);
+                client.ReceiveBufferSize = 4096;
+
+                var chunk = new byte[32 * 1024];
+                for (var i = 0; i < 64; i++)
+                    forwarded.OnData(chunk);
+
+                await Task.Delay(100);
+                forwarded.OnClose();
+
+                await WaitUntilAsync(() => forwarded.IsForceClosed,
+                    "peer CLOSE must be answered even when the TCP client is not reading");
+            }
+        }
+
+        [TestMethod]
+        public async Task Peer_close_waits_for_a_tcp_client_that_reads_slowly()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            using (client)
+            {
+                service.CloseDrainTimeout = TimeSpan.FromMilliseconds(500);
+                client.ReceiveBufferSize = 64 * 1024;
+
+                var chunk = new byte[32 * 1024];
+                for (var i = 0; i < 224; i++)
+                    forwarded.OnData(chunk);
+                forwarded.OnClose();
+
+                // At 4 MiB/s, reading everything takes several times the timeout.
+                var buffer = new byte[32 * 1024];
+                var total = 0;
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    int read;
+                    while ((read = await client.ReceiveAsync(buffer, SocketFlags.None).WaitAsync(TimeSpan.FromSeconds(5))) > 0)
+                    {
+                        total += read;
+                        while (total > elapsed.ElapsedMilliseconds * 4096)
+                            await Task.Delay(10);
+                    }
+                }
+                catch (SocketException)
+                {
+                }
+
+                Assert.AreEqual(224 * chunk.Length, total);
+            }
+        }
+
+        [TestMethod]
+        public async Task Reset_tcp_client_closes_the_channel()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            {
+                client.LingerState = new LingerOption(true, 0);
+                client.Dispose();
+
+                await WaitUntilAsync(() => forwarded.ServerClosed, "the channel outlived its TCP connection");
             }
         }
 
