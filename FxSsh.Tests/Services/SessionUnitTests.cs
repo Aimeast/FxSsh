@@ -258,6 +258,46 @@ namespace FxSsh.Tests.Services
         }
 
         [TestMethod]
+        public async Task Keepalive_counter_is_reset_by_any_inbound_packet()
+        {
+            var (client, server) = CreateSocketPair();
+            try
+            {
+                var session = new Session(server, new Dictionary<string, string>(), "SSH-2.0-X");
+                var disconnected = new TaskCompletionSource<bool>();
+                session.Disconnected += (_, _) => disconnected.TrySetResult(true);
+
+                session.ConfigureKeepalive(TimeSpan.FromMilliseconds(400));
+                _ = session.StartAsync();
+                await client.SendAsync("SSH-2.0-X\r\n"u8.ToArray(), SocketFlags.None);
+
+                // The peer never answers a probe but sends a packet every
+                // 550 ms (~1.4 probe intervals), leaving ample jitter headroom
+                // so three consecutive probes are never missed.
+                var ignore = new byte[]
+                {
+                    0x00, 0x00, 0x00, 0x0C, // packet length = 12
+                    0x06,                   // padding length = 6
+                    0x02,                   // SSH_MSG_IGNORE
+                    0x00, 0x00, 0x00, 0x00, // empty data string
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                };
+
+                for (var i = 0; i < 8; i++)
+                {
+                    await Task.Delay(550);
+                    Assert.IsFalse(disconnected.Task.IsCompleted, $"disconnected a live peer after {(i + 1) * 550} ms");
+                    await client.SendAsync(ignore, SocketFlags.None);
+                }
+            }
+            finally
+            {
+                client.Dispose();
+                server.Dispose();
+            }
+        }
+
+        [TestMethod]
         public async Task Inactivity_timeout_disconnects_an_idle_session()
         {
             var (client, server) = CreateSocketPair();

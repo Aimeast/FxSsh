@@ -1203,8 +1203,11 @@ namespace FxSsh
             ConsiderReExchange();
 
             // Any inbound frame proves the link is alive; refresh the keepalive
-            // idle clock so probing does not fire while the peer is active.
+            // idle clock so probing does not fire while the peer is active,
+            // and forget missed probes: a peer that ignores them but keeps
+            // sending is not dead.
             _lastActivity?.Restart();
+            Volatile.Write(ref _missedProbes, 0);
 
             return message;
         }
@@ -2109,7 +2112,8 @@ namespace FxSsh
         /// has been idle (no inbound or outbound traffic) for <paramref name="idle"/>,
         /// the server sends a keepalive@openssh.com global request every
         /// <paramref name="idle"/> interval. Once three consecutive probes
-        /// have gone unanswered the session is torn down. Pass a non-positive
+        /// have gone out without any packet arriving from the peer the
+        /// session is torn down. Pass a non-positive
         /// value to disable probing. Calling this before the session is
         /// established is allowed; the idle clock starts immediately.
         /// </summary>
