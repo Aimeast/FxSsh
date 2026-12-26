@@ -230,7 +230,9 @@ namespace FxSsh.Services
             {
                 if (Volatile.Read(ref _disposed) != 0)
                 {
-                    try { socket.Close(); } catch { }
+                    // CHANNEL_OPEN is already on its way to the peer, so the
+                    // channel has to be closed along with the socket.
+                    CloseBridge(closeChannel: true);
                     return;
                 }
                 _bridges.Add((channel, socket));

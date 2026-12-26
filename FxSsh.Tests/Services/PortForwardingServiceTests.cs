@@ -192,6 +192,32 @@ namespace FxSsh.Tests.Services
         }
 
         [TestMethod]
+        public async Task Channel_opened_while_the_listener_is_disposed_is_closed()
+        {
+            // cancel-tcpip-forward can dispose the listener between the
+            // CHANNEL_OPEN and the bridge. The peer has an open channel by
+            // then and must be told that it is gone.
+            PortForwardingService service = null!;
+            var opened = new TaskCompletionSource<Channel>();
+            service = StartOnFreePort((_, _, _, _) =>
+            {
+                var channel = new PendingChannel(_connection, 0);
+                service.Dispose();
+                opened.TrySetResult(channel);
+                return channel;
+            }, out var freePort);
+
+            using var client = await ConnectAsync(freePort);
+            var forwarded = await opened.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            forwarded.OnConfirmed(1, 2097152, 32768);
+
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (!forwarded.ServerClosed && DateTime.UtcNow < deadline)
+                await Task.Delay(20);
+            Assert.IsTrue(forwarded.ServerClosed, "the orphaned channel was never closed");
+        }
+
+        [TestMethod]
         public async Task Tcp_client_bytes_are_forwarded_into_the_channel()
         {
             var factoryCalled = new TaskCompletionSource<bool>();
