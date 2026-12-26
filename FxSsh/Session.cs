@@ -302,9 +302,10 @@ namespace FxSsh
         /// <param name="externalToken">Cancel to tear the session down. Optional.</param>
         public async Task StartAsync(CancellationToken externalToken = default)
         {
-            if (!_socket.Connected)
+            if (_disconnected || _socket is not { Connected: true })
             {
-                // The socket died before the session started. Run the normal
+                // The socket died, or the host disconnected the session (which
+                // clears _socket), before the session started. Run the normal
                 // teardown so services are closed and Disconnected fires
                 // instead of leaving a half-constructed session behind.
                 await DisconnectAsync(DisconnectReason.ConnectionLost, "Socket is not connected.").ConfigureAwait(false);

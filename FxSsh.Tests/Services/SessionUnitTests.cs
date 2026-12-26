@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
 using FxSsh;
@@ -66,6 +67,36 @@ namespace FxSsh.Tests.Services
             await session.StartAsync(); // must complete without error
             session.Disconnect();
             server.Dispose();
+        }
+
+        [TestMethod]
+        public async Task StartAsync_after_Disconnect_returns_immediately()
+        {
+            // A host that refuses a client in SshServer.ConnectionAccepted
+            // disconnects the session before the server starts it.
+            var (client, server) = CreateSocketPair();
+            var session = new Session(server, new Dictionary<string, string>(), "SSH-2.0-X");
+
+            await session.DisconnectAsync();
+            await session.StartAsync(); // must complete without error
+
+            client.Dispose();
+        }
+
+        [TestMethod]
+        public async Task StartAsync_returns_when_session_is_already_marked_disconnected()
+        {
+            var (client, server) = CreateSocketPair();
+            using (client)
+            using (server)
+            {
+                var session = new Session(server, new Dictionary<string, string>(), "SSH-2.0-X");
+                typeof(Session)
+                    .GetField("_disconnected", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .SetValue(session, true);
+
+                await session.StartAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
         }
 
         [TestMethod]
