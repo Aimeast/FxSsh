@@ -495,8 +495,14 @@ namespace FxSsh.Services
         /// </summary>
         private void SendPendingCloseOrEofLocked()
         {
+            // Clear the request first: every later window adjust comes back here
+            // and must not send the message again.
+            var sendEof = _pendingEof;
+            _pendingEof = false;
+
             if (_pendingClose is { } pendingClose)
             {
+                _pendingClose = null;
                 ServerClosed = true;
                 if (pendingClose.SignalName != null)
                 {
@@ -508,7 +514,7 @@ namespace FxSsh.Services
                     SendCloseCore(pendingClose.ExitCode);
                 }
             }
-            else if (_pendingEof)
+            else if (sendEof)
             {
                 SendEofCore();
             }

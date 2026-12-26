@@ -131,6 +131,29 @@ namespace FxSsh.Tests.Services
             await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
         }
 
+        /// <summary>RFC 4254 section 5.3: each party sends CLOSE once, and nothing follows it.</summary>
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task Deferred_eof_or_close_is_sent_only_once(bool close)
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+
+            var channel = new PendingChannel(_connection, 1000);
+            if (close)
+                channel.SendClose();
+            else
+                channel.SendEof();
+            channel.OnConfirmed(1, 100, 32768);
+            channel.ClientAdjustWindow(10);
+            channel.ClientAdjustWindow(10);
+            _session.SendMessage(new ChannelSuccessMessage { RecipientChannel = 1 }); // end marker
+
+            var expected = close ? ChannelCloseMessage.MessageNumber : ChannelEofMessage.MessageNumber;
+            Assert.AreEqual(expected, (await peer.ReadPayloadAsync())[0]);
+            Assert.AreEqual(ChannelSuccessMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
         [TestMethod]
         public void ForceClose_isolates_a_throwing_handler_and_still_unregisters_the_channel()
         {
