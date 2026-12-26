@@ -1,7 +1,9 @@
 ﻿using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -540,6 +542,73 @@ namespace FxSsh.IntegrationTests.Integration
                 try { ssh.Kill(entireProcessTree: true); } catch { }
                 try { await sshError.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
             }
+        }
+
+        /// <summary>RFC 4254 section 7.1: "" asks to listen on all addresses of every supported protocol family.</summary>
+        [IntegrationTestMethod]
+        public async Task Remote_forward_to_all_addresses_carries_data_on_each_family()
+        {
+            IntegrationGuard.RequireSshClient();
+            if (OperatingSystem.IsWindows())
+                Assert.Inconclusive("listening on every interface can raise a Windows Firewall prompt");
+
+            await using var server = await TestSshServer.StartAsync();
+            await using var echo = EchoServer.Start();
+            var key = OpenSshClient.GenerateKeyPair(_tempDir);
+            server.AcceptedFingerprints.Add("*");
+
+            // The client turns the "*" bind address into the empty string.
+            var remotePort = GetFreePort();
+            var ssh = OpenSshClient.StartSsh(
+                $"{OpenSshClient.CommonOptions(server.Port, key)} -o BatchMode=yes -N " +
+                $"-R *:{remotePort}:127.0.0.1:{echo.Port} {OpenSshClient.Target(TestSshServer.Username)}");
+
+            var sshError = ssh.StandardError.ReadToEndAsync();
+
+            try
+            {
+                using (await ConnectWithRetryAsync(remotePort, TimeSpan.FromSeconds(20)))
+                {
+                }
+
+                foreach (var address in LocalAddresses())
+                {
+                    using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                    try
+                    {
+                        await socket.ConnectAsync(address, remotePort).WaitAsync(TimeSpan.FromSeconds(5));
+                    }
+                    catch (Exception ex)
+                    {
+                        Assert.Fail($"could not connect to {address}: {ex.Message}");
+                    }
+
+                    var payload = RepeatingPattern(64 * 1024);
+                    AssertPayload(await RoundTripAsync(socket, payload, TimeSpan.FromSeconds(30)), payload);
+                }
+            }
+            finally
+            {
+                try { ssh.Kill(entireProcessTree: true); } catch { }
+                try { await sshError.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+            }
+        }
+
+        /// <summary>The loopback address of each protocol family, and one other address where the host has one.</summary>
+        private static IPAddress[] LocalAddresses()
+        {
+            var others = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(nic => nic.OperationalStatus == OperationalStatus.Up)
+                .SelectMany(nic => nic.GetIPProperties().UnicastAddresses)
+                .Select(unicast => unicast.Address)
+                .Where(address => !IPAddress.IsLoopback(address) && !address.IsIPv6LinkLocal)
+                .ToArray();
+            var ipv4 = others.Where(address => address.AddressFamily == AddressFamily.InterNetwork).Take(1);
+            var ipv6 = others.Where(address => address.AddressFamily == AddressFamily.InterNetworkV6).Take(1);
+
+            return Socket.OSSupportsIPv6
+                ? [IPAddress.Loopback, .. ipv4, IPAddress.IPv6Loopback, .. ipv6]
+                : [IPAddress.Loopback, .. ipv4];
         }
 
         [IntegrationTestMethod]
