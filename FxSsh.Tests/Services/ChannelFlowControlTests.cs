@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
@@ -263,6 +264,27 @@ namespace FxSsh.Tests.Services
             await Task.WhenAll(confirm, close).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.AreEqual(ChannelEofMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
             Assert.AreEqual(ChannelCloseMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        /// <summary>
+        /// RFC 4254 section 5.2: an adjust adds to the window. The receive loop
+        /// handles it at once, so it can overtake the queued confirmation.
+        /// </summary>
+        [TestMethod]
+        public async Task Window_adjust_handled_before_the_confirmation_only_adds_credit()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            var channel = new PendingChannel(_connection, 1000);
+            channel.SendClose();
+
+            channel.ClientAdjustWindow(50);
+            Assert.IsFalse(channel.ServerClosed, "closed before the peer's channel id was known");
+
+            channel.OnConfirmed(7, 100, 32768);
+            Assert.AreEqual(150u, channel.ClientWindowSize);
+            var close = await peer.ReadPayloadAsync();
+            Assert.AreEqual(ChannelCloseMessage.MessageNumber, close[0]);
+            Assert.AreEqual(7u, BinaryPrimitives.ReadUInt32BigEndian(close.AsSpan(1)));
         }
 
         [TestMethod]

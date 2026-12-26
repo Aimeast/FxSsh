@@ -147,7 +147,8 @@ namespace FxSsh.Services
                 ClientChannelId = clientChannelId;
                 ClientInitialWindowSize = peerInitialWindowSize;
                 ClientMaxPacketSize = peerMaximumPacketSize;
-                ClientWindowSize = peerInitialWindowSize;
+                // Add to it: an adjust may already have been handled.
+                ClientWindowSize = (uint)Math.Min(uint.MaxValue, (ulong)ClientWindowSize + peerInitialWindowSize);
                 PendingConfirmation = false;
 
                 // Flush bytes produced while pending. Window credit is
@@ -835,6 +836,12 @@ namespace FxSsh.Services
                 // Saturate instead of wrapping: a malicious/huge adjust must
                 // not reset the credit to a tiny value via uint overflow.
                 ClientWindowSize = (uint)Math.Min(uint.MaxValue, (ulong)ClientWindowSize + bytesToAdd);
+
+                // Adjusts are handled ahead of queued messages, so this one can
+                // overtake the confirmation. Nothing can be sent until then:
+                // the peer's channel id and packet size are still unknown.
+                if (PendingConfirmation)
+                    return;
 
                 // Queued bytes from before confirmation have priority over
                 // any sender that is waiting for this credit.
