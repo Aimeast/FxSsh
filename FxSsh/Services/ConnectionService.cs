@@ -40,9 +40,9 @@ namespace FxSsh.Services
         private int _serverChannelCounter = -1;
 
         // Reverse port forwarding: one listener per (address, port) the peer
-        // requested via "tcpip-forward". Keyed by (address, port) using the
-        // bound endpoint the listener actually used (so cancel-tcpip-forward
-        // matches against the bound port the peer learned from our SUCCESS).
+        // requested via "tcpip-forward". Keyed by the address as requested and
+        // the bound port (so cancel-tcpip-forward matches against the bound
+        // port the peer learned from our SUCCESS).
         private readonly Dictionary<(string address, uint port), PortForwardingService> _forwarders = new();
 
         /// <summary>
@@ -362,7 +362,12 @@ namespace FxSsh.Services
             PortForwardingService fwd;
             try
             {
-                fwd = new PortForwardingService(address, port, OpenForwardedChannel);
+                // Report the address as the peer wrote it: OpenSSH matches it
+                // literally against its request, so "localhost" must not come
+                // back as "127.0.0.1", nor "" as "0.0.0.0".
+                fwd = new PortForwardingService(address, port,
+                    (_, boundPort, originatorIP, originatorPort) =>
+                        OpenForwardedChannel(address, boundPort, originatorIP, originatorPort));
                 fwd.Start();
             }
             catch
@@ -375,7 +380,7 @@ namespace FxSsh.Services
 
             Log.Info($"Reverse forward bound at {fwd.BoundAddress}:{fwd.BoundPort}.");
             lock (_locker)
-                _forwarders[(fwd.BoundAddress, fwd.BoundPort)] = fwd;
+                _forwarders[(address, fwd.BoundPort)] = fwd;
 
             if (message.WantReply)
             {
@@ -417,7 +422,7 @@ namespace FxSsh.Services
             {
                 if (!_forwarders.TryGetValue((address, port), out fwd))
                 {
-                    // Address may have been normalized by the listener (e.g. Any).
+                    // The peer may spell the address differently when cancelling.
                     // Fall back by port alone, but only when exactly one
                     // listener matches: with several listeners on the same
                     // port across addresses, guessing would tear down the
@@ -462,7 +467,7 @@ namespace FxSsh.Services
         /// Sends SSH_MSG_CHANNEL_OPEN "forwarded-tcpip" to the peer, returns the
         /// pending channel handle. Returns null if the peer rejects the open.
         /// </summary>
-        private Channel OpenForwardedChannel(string boundAddress, uint boundPort,
+        private Channel OpenForwardedChannel(string requestedAddress, uint boundPort,
             string originatorIP, uint originatorPort)
         {
             var serverChannelId = (uint)Interlocked.Increment(ref _serverChannelCounter);
@@ -487,7 +492,7 @@ namespace FxSsh.Services
                 serverChannelId,
                 Session.InitialLocalWindowSize,
                 Session.LocalChannelDataPacketSize,
-                boundAddress, boundPort,
+                requestedAddress, boundPort,
                 originatorIP, originatorPort);
             _session.SendMessage(open);
 

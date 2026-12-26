@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
@@ -708,6 +709,42 @@ namespace FxSsh.Tests.Services
                     .ToByteArray(),
             };
             _connection.HandleMessageCore(cancel);
+        }
+
+        private static GlobalRequestMessage ForwardRequest(string address, uint port)
+            => new()
+            {
+                RequestName = "tcpip-forward",
+                WantReply = true,
+                RequestData = new SshDataWriter().Write(address, Encoding.ASCII).Write(port).ToByteArray(),
+            };
+
+        /// <summary>RFC 4254 section 7.1: "localhost" asks to listen on the loopback addresses.</summary>
+        [TestMethod]
+        public async Task Localhost_forward_binds_loopback_and_reports_the_requested_address()
+        {
+            _connection.TcpForwardRequestReceived += (_, e) => e.Accepted = true;
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+
+            _connection.HandleMessageCore(ForwardRequest("localhost", 0));
+            var reply = await peer.ReadPayloadAsync();
+            Assert.AreEqual(RequestSuccessMessage.MessageNumber, reply[0]);
+            var port = BinaryPrimitives.ReadUInt32BigEndian(reply.AsSpan(1));
+
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, (int)port);
+
+            // OpenSSH refuses a forwarded channel whose address is not
+            // literally the one it asked for.
+            var open = await peer.ReadPayloadAsync();
+            Assert.AreEqual(ChannelOpenMessage.MessageNumber, open[0]);
+            var reader = new SshDataReader(open.AsMemory(1));
+            Assert.AreEqual("forwarded-tcpip", reader.ReadString(Encoding.ASCII));
+            reader.ReadUInt32();
+            reader.ReadUInt32();
+            reader.ReadUInt32();
+            Assert.AreEqual("localhost", reader.ReadString(Encoding.ASCII));
+            Assert.AreEqual(port, reader.ReadUInt32());
         }
 
         [TestMethod]

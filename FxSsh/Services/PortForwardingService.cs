@@ -55,7 +55,7 @@ namespace FxSsh.Services
         /// Initializes a new instance of the <see cref="PortForwardingService"/> class
         /// for one reverse-forwarded (address, port) endpoint.
         /// </summary>
-        /// <param name="address">Bind address as requested by the peer. Empty/null selects IPv4Any.</param>
+        /// <param name="address">Bind address as requested by the peer. Empty/null selects IPv4Any and "localhost" selects the IPv4 loopback address.</param>
         /// <param name="port">Bind port. 0 lets the OS choose; the chosen port is exposed via BoundPort.</param>
         /// <param name="openForwardedChannel">Factory that opens an outbound forwarded-tcpip channel
         /// and returns the Channel handle. Receives (boundAddress, boundPort, originatorIP, originatorPort).</param>
@@ -68,7 +68,12 @@ namespace FxSsh.Services
             _openForwardedChannel = openForwardedChannel
                 ?? throw new ArgumentNullException(nameof(openForwardedChannel));
 
-            var ip = string.IsNullOrEmpty(address) ? IPAddress.Any : IPAddress.Parse(address);
+            var ip = address switch
+            {
+                null or "" => IPAddress.Any,
+                _ when address.Equals("localhost", StringComparison.OrdinalIgnoreCase) => IPAddress.Loopback,
+                _ => IPAddress.Parse(address),
+            };
             _endpoint = new IPEndPoint(ip, (int)port);
             BoundAddress = ip.ToString();
             // BoundPort is set after Start() resolves the OS-assigned port.
