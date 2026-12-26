@@ -476,15 +476,21 @@ namespace FxSsh.Services
 
         /// <summary>
         /// Factory called by PortForwardingService for each inbound TCP connection.
-        /// Sends SSH_MSG_CHANNEL_OPEN "forwarded-tcpip" to the peer, returns the
-        /// pending channel handle. Returns null if the peer rejects the open.
+        /// Registers the pending channel; PortForwardingService has it send
+        /// SSH_MSG_CHANNEL_OPEN "forwarded-tcpip" once the bridge is wired up.
+        /// Returns null when the channel limit has been reached.
         /// </summary>
         private Channel OpenForwardedChannel(string requestedAddress, uint boundPort,
             string originatorIP, uint originatorPort)
         {
             var serverChannelId = (uint)Interlocked.Increment(ref _serverChannelCounter);
 
-            var channel = new PendingForwardedChannel(this, serverChannelId);
+            var channel = new PendingForwardedChannel(this, serverChannelId, new ForwardedTcpIpOpenMessage(
+                serverChannelId,
+                Session.InitialLocalWindowSize,
+                Session.LocalChannelDataPacketSize,
+                requestedAddress, boundPort,
+                originatorIP, originatorPort));
             lock (_locker)
             {
                 if (_channels.Count >= _session.Limits.MaximumChannels)
@@ -496,17 +502,6 @@ namespace FxSsh.Services
                 }
                 _channels[serverChannelId] = channel;
             }
-
-            if (Log.IsEnabled(LogLevel.Trace))
-                Log.Trace($"Forwarded channel {serverChannelId} opened to peer, awaiting confirmation.");
-
-            var open = new ForwardedTcpIpOpenMessage(
-                serverChannelId,
-                Session.InitialLocalWindowSize,
-                Session.LocalChannelDataPacketSize,
-                requestedAddress, boundPort,
-                originatorIP, originatorPort);
-            _session.SendMessage(open);
 
             return channel;
         }
@@ -582,8 +577,17 @@ namespace FxSsh.Services
             // (buffering outbound data until OPEN_CONFIRMATION resolves the
             // peer window); the 5-parameter public ctor would leave the peer
             // window at zero and stall every send forever.
-            public PendingForwardedChannel(ConnectionService svc, uint serverChannelId)
-                : base(svc, serverChannelId) { }
+            public PendingForwardedChannel(ConnectionService svc, uint serverChannelId, ForwardedTcpIpOpenMessage open)
+                : base(svc, serverChannelId) => _open = open;
+
+            private readonly ForwardedTcpIpOpenMessage _open;
+
+            internal override void SendOpen()
+            {
+                if (Log.IsEnabled(LogLevel.Trace))
+                    Log.Trace($"Forwarded channel {ServerChannelId} opened to peer, awaiting confirmation.");
+                _connectionService._session.SendMessage(_open);
+            }
         }
 
         private void HandleMessage(DirectTcpIpMessage message)

@@ -746,6 +746,15 @@ namespace FxSsh.Services
             _connectionService._session.SendMessage(new ChannelCloseMessage { RecipientChannel = ClientChannelId });
         }
 
+        /// <summary>
+        /// Sends the CHANNEL_OPEN of a server-initiated channel. The consumer
+        /// calls this once it has subscribed to the channel's events, because
+        /// the peer's answer and first data can arrive immediately.
+        /// </summary>
+        internal virtual void SendOpen()
+        {
+        }
+
         internal void OnData(ReadOnlyMemory<byte> data)
             => OnData(ChannelDataLease.Wrap(data));
 

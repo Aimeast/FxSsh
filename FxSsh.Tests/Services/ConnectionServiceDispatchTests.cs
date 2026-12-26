@@ -908,6 +908,58 @@ namespace FxSsh.Tests.Services
             Assert.IsTrue(lockFree, "another thread could not reach the service during teardown");
         }
 
+        /// <summary>Plays a peer whose answer to a CHANNEL_OPEN is handled before the opening thread runs on.</summary>
+        private sealed class AnswerOpenAtOnceSink(ConnectionService connection) : ILogSink
+        {
+            public void Write(LogLevel level, string message, Exception? exception = null)
+            {
+                if (!message.StartsWith("Sent msg=ForwardedTcpIpOpenMessage", StringComparison.Ordinal))
+                    return;
+
+                connection.HandleMessageCore(new ChannelOpenConfirmationMessage
+                {
+                    RecipientChannel = 0,
+                    SenderChannel = 5,
+                    InitialWindowSize = 0x200000,
+                    MaximumPacketSize = 32768,
+                });
+                connection.HandleMessageCore(new ChannelDataMessage { RecipientChannel = 0, Data = "banner"u8.ToArray() });
+                connection.HandleMessageCore(new ChannelEofMessage { RecipientChannel = 0 });
+                connection.HandleMessageCore(new ChannelCloseMessage { RecipientChannel = 0 });
+                System.Threading.Thread.Sleep(300); // time for the message loop to handle them
+            }
+        }
+
+        [TestMethod]
+        public async Task Forwarded_channel_loses_nothing_the_peer_sends_at_once()
+        {
+            _connection.TcpForwardRequestReceived += (_, e) => e.Accepted = true;
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            _connection.HandleMessageCore(ForwardRequest("127.0.0.1", 0));
+            var reply = await peer.ReadPayloadAsync();
+            Assert.AreEqual(RequestSuccessMessage.MessageNumber, reply[0]);
+
+            Log.Configure(new LogOptions { MinLevel = LogLevel.Trace, Sink = new AnswerOpenAtOnceSink(_connection) });
+            try
+            {
+                using var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, (int)BinaryPrimitives.ReadUInt32BigEndian(reply.AsSpan(1)));
+                using var reader = new System.IO.StreamReader(client.GetStream());
+                Assert.AreEqual("banner", await reader.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+
+                Assert.AreEqual(ChannelOpenMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+                byte[] payload;
+                do
+                    payload = await peer.ReadPayloadAsync();
+                while (payload[0] == ChannelEofMessage.MessageNumber);
+                Assert.AreEqual(ChannelCloseMessage.MessageNumber, payload[0]);
+            }
+            finally
+            {
+                Log.Configure(null);
+            }
+        }
+
         [TestMethod]
         public void HandleMessageCore_rejects_null()
         {

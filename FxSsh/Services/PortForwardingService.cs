@@ -177,9 +177,9 @@ namespace FxSsh.Services
                     var remote = (IPEndPoint)client.RemoteEndPoint;
 
                     // Open an outbound forwarded-tcpip channel to the peer. The
-                    // factory is responsible for sending SSH_MSG_CHANNEL_OPEN and
-                    // returning the Channel handle. If the peer rejects, drop the
-                    // TCP connection silently.
+                    // factory registers the Channel; BridgeAsync has it send
+                    // SSH_MSG_CHANNEL_OPEN. If the peer rejects, drop the TCP
+                    // connection silently.
                     Channel channel;
                     try
                     {
@@ -264,22 +264,13 @@ namespace FxSsh.Services
             // A force-closed channel (e.g. the peer rejected the forwarded
             // open) will never see a CHANNEL_CLOSE exchange - release the
             // bridged socket so the pump ends instead of lingering forever.
-            // Subscribe before anything else can observe the channel: the
-            // peer's CHANNEL_OPEN_FAILURE is processed on the message loop
-            // and may land before this task even gets scheduled, and
-            // ForceClose fires the event synchronously - subscribing later
-            // would miss it.
             channel.ForceClosed += (_, _) => CloseBridge();
 
             if (channel.IsForceClosed)
             {
-                // The open was rejected before the subscription above
-                // existed, so the handler never ran. Release the socket and
-                // skip the bridge entirely; nothing may be written on the
-                // channel because the peer already removed it, and newer
-                // OpenSSH clients answer packets for a nonexistent channel
-                // with a protocol-error disconnect.
-                Log.Debug($"Forwarded channel {channel.ServerChannelId} rejected before bridging; dropping the accepted socket.");
+                // The session was torn down before the subscription above
+                // existed, so the handler never ran.
+                Log.Debug($"Forwarded channel {channel.ServerChannelId} closed before bridging; dropping the accepted socket.");
                 CloseBridge();
                 return;
             }
@@ -287,14 +278,8 @@ namespace FxSsh.Services
             Log.Debug($"Bridge established: channel {channel.ServerChannelId} <-> {socket.RemoteEndPoint}.");
             lock (_bridgeLocker)
             {
-                if (Volatile.Read(ref _disposed) != 0)
-                {
-                    // CHANNEL_OPEN is already on its way to the peer, so the
-                    // channel has to be closed along with the socket.
-                    CloseBridge(closeChannel: true);
-                    return;
-                }
-                _bridges.Add((channel, socket));
+                if (Volatile.Read(ref _disposed) == 0)
+                    _bridges.Add((channel, socket));
             }
 
             // Queue writes asynchronously and in order. The bounded channel
@@ -415,6 +400,22 @@ namespace FxSsh.Services
             // EOF ends one direction only; CLOSE ends both.
             channel.EofReceived += (_, _) => _ = EndOfPeerDataAsync();
             channel.CloseReceived += (_, _) => _ = CloseAfterDrainAsync();
+
+            // Only now: the peer's answer, data, EOF and CLOSE can follow the
+            // open at once, and none of them may be missed.
+            try
+            {
+                channel.SendOpen();
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"Forwarded channel {channel.ServerChannelId} could not be opened: {ex.Message}");
+                channel.ForceClose();
+            }
+
+            // The listener was disposed too early to find this bridge.
+            if (Volatile.Read(ref _disposed) != 0)
+                CloseBridge();
 
             // Socket -> channel pump. The receive buffer is rented from the
             // SSH packet pool and returned once the pump ends, so a server
