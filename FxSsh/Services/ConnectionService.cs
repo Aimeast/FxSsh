@@ -122,23 +122,30 @@ namespace FxSsh.Services
             while (_messageChannel.Reader.TryRead(out var pending))
                 (pending as ChannelDataMessage)?.DataLease?.ReleaseIfNotRetained();
 
+            Channel[] channels;
+            PortForwardingService[] forwarders;
             lock (_locker)
             {
-                foreach (var channel in _channels.Values.ToArray())
-                {
-                    // One failing channel teardown must not abort the close of
-                    // the remaining channels or the reverse-forward listeners.
-                    try { channel.ForceClose(); }
-                    catch (Exception ex) { Log.Warn($"Force-closing a channel during session teardown failed: {ex.Message}"); }
-                }
-
-                // Tear down all reverse-forward listeners; their TCP sockets
-                // are independent of the SSH session and must not outlive it.
-                foreach (var fwd in _forwarders.Values)
-                {
-                    try { fwd.Dispose(); } catch { }
-                }
+                channels = [.. _channels.Values];
+                forwarders = [.. _forwarders.Values];
                 _forwarders.Clear();
+            }
+
+            // Outside the lock: both calls take locks of their own and run
+            // handlers that may wait for a thread that needs this one.
+            foreach (var channel in channels)
+            {
+                // One failing channel teardown must not abort the close of
+                // the remaining channels or the reverse-forward listeners.
+                try { channel.ForceClose(); }
+                catch (Exception ex) { Log.Warn($"Force-closing a channel during session teardown failed: {ex.Message}"); }
+            }
+
+            // Tear down all reverse-forward listeners; their TCP sockets
+            // are independent of the SSH session and must not outlive it.
+            foreach (var fwd in forwarders)
+            {
+                try { fwd.Dispose(); } catch { }
             }
         }
 

@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
 using FxSsh;
@@ -887,6 +888,24 @@ namespace FxSsh.Tests.Services
                 _connection.HandleMessageCore((ConnectionServiceMessage)message);
 
             Assert.AreEqual(ChannelWindowAdjustMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        [TestMethod]
+        public void Service_teardown_runs_channel_handlers_without_the_service_lock()
+        {
+            _connection.HandleMessageCore(OpenSessionMessage());
+            var channels = (Dictionary<uint, Channel>)typeof(ConnectionService)
+                .GetField("_channels", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .GetValue(_connection)!;
+            Assert.IsTrue(System.Threading.SpinWait.SpinUntil(() => channels.Count == 1, TimeSpan.FromSeconds(5)));
+            var channel = channels[0];
+
+            var lockFree = false;
+            channel.ForceClosed += (_, _) =>
+                lockFree = Task.Run(() => _connection.RemoveChannel(channel)).Wait(TimeSpan.FromSeconds(2));
+            _connection.CloseService();
+
+            Assert.IsTrue(lockFree, "another thread could not reach the service during teardown");
         }
 
         [TestMethod]

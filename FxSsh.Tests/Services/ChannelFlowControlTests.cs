@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using FxSsh;
 using FxSsh.Messages.Connection;
@@ -215,6 +216,53 @@ namespace FxSsh.Tests.Services
             post.OnConfirmed(2, 100, 32768);
             post.SendClose();
             Assert.ThrowsExactly<ObjectDisposedException>(() => post.SendData(new byte[10]));
+        }
+
+        [TestMethod]
+        public void OnClose_invokes_ForceClosed_without_holding_window_lock()
+        {
+            var channel = new PendingChannel(_connection, 1000);
+            channel.SendData(new byte[150]);
+            channel.OnConfirmed(1, 100, 32768);
+            channel.SendClose();
+
+            var lockFree = false;
+            channel.ForceClosed += (_, _) =>
+            {
+                lockFree = Task.Run(() => channel.ClientAdjustWindow(1)).Wait(TimeSpan.FromSeconds(2));
+            };
+
+            channel.OnClose();
+
+            Assert.IsTrue(lockFree, "ForceClosed must not run while _windowLocker is held");
+            Assert.IsTrue(channel.IsForceClosed);
+        }
+
+        /// <summary>RFC 4254 section 5.3: an EOF must not follow the CLOSE of the same channel.</summary>
+        [TestMethod]
+        public async Task Close_cannot_overtake_a_deferred_eof()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            var channel = new PendingChannel(_connection, 1000);
+            channel.SendEof();
+
+            // Hold up every send, so the EOF is stuck on its way out.
+            var sendLock = typeof(Session)
+                .GetField("_locker", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .GetValue(_session)!;
+            Task confirm, close;
+            lock (sendLock)
+            {
+                confirm = Task.Run(() => channel.OnConfirmed(1, 1000, 32768));
+                Assert.IsTrue(SpinWait.SpinUntil(() => channel.ServerMarkedEof, TimeSpan.FromSeconds(5)));
+                close = Task.Run(() => channel.SendClose());
+                Assert.IsFalse(SpinWait.SpinUntil(() => channel.ServerClosed, TimeSpan.FromMilliseconds(300)),
+                    "the channel closed while its EOF was still unsent");
+            }
+
+            await Task.WhenAll(confirm, close).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(ChannelEofMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+            Assert.AreEqual(ChannelCloseMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
         }
 
         [TestMethod]

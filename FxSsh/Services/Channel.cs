@@ -175,6 +175,7 @@ namespace FxSsh.Services
             }
 
             signal?.TrySetResult(true);
+            CheckBothClosed();
         }
 
         /// <summary>Gets the channel identifier the client assigned to this channel (the peer's sender channel).</summary>
@@ -631,8 +632,6 @@ namespace FxSsh.Services
             if (exitCode.HasValue)
                 _connectionService._session.SendMessage(new ExitStatusMessage { RecipientChannel = ClientChannelId, ExitStatus = exitCode.Value });
             _connectionService._session.SendMessage(new ChannelCloseMessage { RecipientChannel = ClientChannelId });
-
-            CheckBothClosed();
         }
 
         /// <summary>
@@ -670,6 +669,7 @@ namespace FxSsh.Services
                 }
 
                 SendCloseCore(exitCode);
+                CheckBothClosed();
             }
             finally
             {
@@ -724,6 +724,7 @@ namespace FxSsh.Services
                 }
 
                 SendSignalCloseCore(signalName, coreDumped, errorMessage, language);
+                CheckBothClosed();
             }
             finally
             {
@@ -742,8 +743,6 @@ namespace FxSsh.Services
                 Language = language ?? "en",
             });
             _connectionService._session.SendMessage(new ChannelCloseMessage { RecipientChannel = ClientChannelId });
-
-            CheckBothClosed();
         }
 
         internal void OnData(ReadOnlyMemory<byte> data)
@@ -861,6 +860,7 @@ namespace FxSsh.Services
             }
 
             signal?.TrySetResult(true);
+            CheckBothClosed();
         }
 
         private void ServerAttemptAdjustWindow(uint messageLength)
@@ -907,6 +907,11 @@ namespace FxSsh.Services
             }
         }
 
+        /// <summary>
+        /// Finishes the channel once both sides have closed it. Must not be
+        /// called while holding <see cref="_windowLocker"/>: this runs host
+        /// handlers and takes the connection service's lock.
+        /// </summary>
         private void CheckBothClosed()
         {
             if (ClientClosed && ServerClosed)
