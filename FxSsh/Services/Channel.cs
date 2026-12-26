@@ -487,6 +487,13 @@ namespace FxSsh.Services
             ReleaseBufferedBytes(releasedBytes);
         }
 
+        private void DropPendingSendsLocked()
+        {
+            foreach (var pending in _pendingSends)
+                ReleaseBufferedBytes(pending.Length);
+            _pendingSends.Clear();
+        }
+
         /// <summary>
         /// Fire a close/EOF that was deferred behind queued data. The caller
         /// holds <see cref="_windowLocker"/> and <see cref="_pendingSends"/>
@@ -523,7 +530,7 @@ namespace FxSsh.Services
         /// <summary>
         /// Await the peer's receive window to reopen. Returns when
         /// ClientWindowSize &gt; 0 or throws ObjectDisposedException after the
-        /// channel was force-closed (matching the synchronous SendData
+        /// peer closed the channel or it was force-closed (matching the synchronous SendData
         /// teardown semantics).
         /// </summary>
         private async ValueTask WaitForWindowAsync()
@@ -535,7 +542,7 @@ namespace FxSsh.Services
                 {
                     if (ClientWindowSize > 0)
                         return;
-                    if (_forceClosed)
+                    if (_forceClosed || ClientClosed)
                         throw new ObjectDisposedException(nameof(Channel));
                     _windowWaiters++;
                     signal = _windowTcs;
@@ -774,9 +781,32 @@ namespace FxSsh.Services
         internal void OnClose()
         {
             Log.Debug($"Channel {ServerChannelId} close received.");
-            ClientClosed = true;
+
+            TaskCompletionSource<bool> signal = null;
+            lock (_windowLocker)
+            {
+                ClientClosed = true;
+
+                // The peer grants no more window, so queued bytes can never be
+                // sent. Drop them, and wake the parked senders, so that our own
+                // CLOSE is not stuck behind them.
+                DropPendingSendsLocked();
+                if (_windowWaiters > 0)
+                {
+                    signal = _windowTcs;
+                    _windowTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+            }
+
+            signal?.TrySetResult(true);
 
             CloseReceived?.Invoke(this, EventArgs.Empty);
+
+            lock (_windowLocker)
+            {
+                if (!PendingConfirmation && !_forceClosed && !ServerClosed)
+                    SendPendingCloseOrEofLocked();
+            }
 
             CheckBothClosed();
         }
@@ -889,9 +919,7 @@ namespace FxSsh.Services
                 // Nothing queued before confirmation can be delivered anymore;
                 // release the payload copies and their backlog reservations
                 // promptly.
-                foreach (var pending in _pendingSends)
-                    ReleaseBufferedBytes(pending.Length);
-                _pendingSends.Clear();
+                DropPendingSendsLocked();
 
                 // Wake every sender parked in WaitForWindowAsync; it re-checks
                 // _forceClosed and throws ObjectDisposedException, matching the

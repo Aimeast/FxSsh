@@ -154,6 +154,39 @@ namespace FxSsh.Tests.Services
             Assert.AreEqual(ChannelSuccessMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
         }
 
+        /// <summary>RFC 4254 section 5.3: a received CLOSE must be answered with a CLOSE.</summary>
+        [TestMethod]
+        public async Task Peer_close_releases_a_send_parked_on_a_zero_window()
+        {
+            // No window adjust can follow the peer's CLOSE, so the parked send
+            // would otherwise wait forever and keep our own CLOSE behind it.
+            var channel = new SessionChannel(_connection, 1, 100, 32768, 1000);
+            var parked = channel.SendDataAsync(new byte[150]);
+            await Task.Delay(100);
+            Assert.IsFalse(parked.IsCompleted);
+
+            channel.OnClose();
+
+            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => parked.WaitAsync(TimeSpan.FromSeconds(5)));
+            await channel.SendCloseAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsTrue(channel.IsForceClosed);
+        }
+
+        /// <summary>RFC 4254 section 5.3: a received CLOSE must be answered with a CLOSE.</summary>
+        [TestMethod]
+        public void Peer_close_releases_a_close_deferred_behind_undeliverable_data()
+        {
+            var channel = new PendingChannel(_connection, 1000);
+            channel.SendData(new byte[150]);
+            channel.OnConfirmed(1, 100, 32768);
+            channel.SendClose();
+            Assert.IsFalse(channel.ServerClosed, "the close waits for the queued data");
+
+            channel.OnClose();
+
+            Assert.IsTrue(channel.IsForceClosed);
+        }
+
         [TestMethod]
         public void ForceClose_isolates_a_throwing_handler_and_still_unregisters_the_channel()
         {
