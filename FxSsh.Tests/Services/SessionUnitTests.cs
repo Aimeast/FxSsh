@@ -445,6 +445,27 @@ namespace FxSsh.Tests.Services
         }
 
         [TestMethod]
+        public async Task Timeouts_configured_after_a_disconnect_start_no_timer()
+        {
+            var (client, server) = CreateSocketPair();
+            using (client)
+            using (server)
+            {
+                var session = new Session(server, new Dictionary<string, string>(), "SSH-2.0-X");
+                await session.DisconnectAsync();
+
+                session.ConfigureKeepalive(TimeSpan.FromMinutes(1));
+                session.ConfigureInactivityTimeout(TimeSpan.FromMinutes(1));
+
+                // Nothing disposes a timer created now; it would keep the
+                // session in memory for the life of the process.
+                Assert.IsNull(typeof(Session)
+                    .GetField("_lifecycleTimer", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .GetValue(session));
+            }
+        }
+
+        [TestMethod]
         public async Task Without_an_inactivity_timeout_an_idle_session_stays_connected()
         {
             var (client, server) = CreateSocketPair();

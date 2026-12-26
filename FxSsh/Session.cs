@@ -2157,7 +2157,9 @@ namespace FxSsh
                 && (period <= TimeSpan.Zero || _inactivityTimeout < period))
                 period = _inactivityTimeout;
 
-            if (period <= TimeSpan.Zero)
+            // Teardown has already released the timer; one created after that
+            // would never be disposed.
+            if (period <= TimeSpan.Zero || _disconnected)
             {
                 _lifecycleTimer?.Dispose();
                 _lifecycleTimer = null;
