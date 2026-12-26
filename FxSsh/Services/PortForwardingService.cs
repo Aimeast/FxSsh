@@ -257,7 +257,7 @@ namespace FxSsh.Services
                 {
                     // Overload abort: tell the peer the channel is gone
                     // instead of leaving it half-open until session teardown.
-                    _ = CloseChannelAsync(channel, 1);
+                    _ = CloseChannelAsync(channel);
                 }
             }
 
@@ -478,11 +478,11 @@ namespace FxSsh.Services
             }
         }
 
-        private static async Task CloseChannelAsync(Channel channel, uint? exitCode = null)
+        private static async Task CloseChannelAsync(Channel channel)
         {
             try
             {
-                await channel.SendCloseAsync(exitCode).WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+                await channel.SendCloseAsync().WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
             }
             catch { }
         }

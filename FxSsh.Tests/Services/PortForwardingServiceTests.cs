@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using FxSsh;
 using FxSsh.Logging;
+using FxSsh.Messages.Connection;
 using FxSsh.Services;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -476,6 +477,28 @@ namespace FxSsh.Tests.Services
 
                 Assert.AreEqual(224 * chunk.Length, total);
             }
+        }
+
+        [TestMethod]
+        public async Task Channel_opened_while_the_listener_is_disposed_sends_only_close()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            PortForwardingService service = null!;
+            var opened = new TaskCompletionSource<Channel>();
+            service = StartOnFreePort((_, _, _, _) =>
+            {
+                var channel = new PendingChannel(_connection, 0);
+                service.Dispose();
+                opened.TrySetResult(channel);
+                return channel;
+            }, out var port);
+
+            using var client = await ConnectAsync(port);
+            var forwarded = await opened.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            forwarded.OnConfirmed(1, 2097152, 32768);
+
+            var payload = await peer.ReadPayloadAsync();
+            Assert.AreEqual(ChannelCloseMessage.MessageNumber, payload[0]);
         }
 
         [TestMethod]
