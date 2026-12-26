@@ -122,7 +122,7 @@ namespace FxSsh.Algorithms
         /// <returns>true when the signature is valid; otherwise false.</returns>
         public override bool VerifyData(byte[] data, byte[] signature)
         {
-            return _algorithm.VerifyData(data, signature, _sha, RSASignaturePadding.Pkcs1);
+            return _algorithm.VerifyData(data, RestoreLeadingZeros(signature), _sha, RSASignaturePadding.Pkcs1);
         }
 
         /// <summary>
@@ -133,7 +133,22 @@ namespace FxSsh.Algorithms
         /// <returns>true when the signature is valid; otherwise false.</returns>
         public override bool VerifyHash(byte[] hash, byte[] signature)
         {
-            return _algorithm.VerifyHash(hash, signature, _sha, RSASignaturePadding.Pkcs1);
+            return _algorithm.VerifyHash(hash, RestoreLeadingZeros(signature), _sha, RSASignaturePadding.Pkcs1);
+        }
+
+        /// <summary>
+        /// Pads a signature to the modulus length. Some signers omit leading
+        /// zeros, but .NET only verifies full-length signatures.
+        /// </summary>
+        private byte[] RestoreLeadingZeros(byte[] signature)
+        {
+            var modulusLength = (_algorithm.KeySize + 7) / 8;
+            if (signature == null || signature.Length >= modulusLength)
+                return signature;
+
+            var padded = new byte[modulusLength];
+            signature.CopyTo(padded, modulusLength - signature.Length);
+            return padded;
         }
 
         /// <summary>

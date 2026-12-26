@@ -46,6 +46,31 @@ namespace FxSsh.Tests.Keys
         }
 
         [TestMethod]
+        public void RsaKey_accepts_signatures_with_leading_zeros_omitted()
+        {
+            // RFC 8332 section 3: some signers drop leading zeros of S. One
+            // signature in 256 starts with a zero byte; sign until one does.
+            var key = new RsaKey(256, NewRsaPem());
+            byte[] data;
+            byte[] signature;
+            var counter = 0;
+            do
+            {
+                Assert.IsTrue(counter < 10000, "no signature with a leading zero found");
+                data = BitConverter.GetBytes(counter++);
+                signature = key.SignData(data);
+            }
+            while (signature[0] != 0);
+
+            var shortened = signature.SkipWhile(b => b == 0).ToArray();
+            Assert.IsTrue(key.VerifyData(data, shortened));
+            Assert.IsTrue(key.VerifyHash(SHA256.HashData(data), shortened));
+
+            Assert.IsFalse(key.VerifyData(data, shortened[1..]));
+            Assert.IsFalse(key.VerifyData(data, Array.Empty<byte>()));
+        }
+
+        [TestMethod]
         public void RsaKey_key_blob_round_trips_and_fingerprints_are_stable()
         {
             var pem = NewRsaPem();
