@@ -94,8 +94,9 @@ namespace FxSsh.Services
         /// for client-initiated forwarding, or "forwarded-tcpip" when a
         /// connection arrives on a reverse-forwarded listener. The channel is
         /// already confirmed at this point, so the event is informational
-        /// (target host, port and originator); no accept/reject decision is
-        /// sent back to the peer.
+        /// (target host, port and originator); a handler that does not want
+        /// the connection must close the channel. Without any handler the
+        /// open is refused.
         /// </summary>
         public event EventHandler<TcpRequestArgs> TcpForwardRequest;
 
@@ -288,6 +289,8 @@ namespace FxSsh.Services
 
         private void HandleMessage(ForwardedTcpIpMessage message)
         {
+            if (RefuseUnhandledTcpChannel(message))
+                return;
             var channel = HandleChannelOpenMessage(message);
             if (channel == null)
                 return;
@@ -569,6 +572,8 @@ namespace FxSsh.Services
         private void HandleMessage(DirectTcpIpMessage message)
         {
             Log.Info($"Direct TCP forward requested: {message.Host}:{message.Port}.");
+            if (RefuseUnhandledTcpChannel(message))
+                return;
             var channel = HandleChannelOpenMessage(message);
             if (channel == null)
                 return;
@@ -791,6 +796,23 @@ namespace FxSsh.Services
 
             _session.SendMessage(msg);
             return channel;
+        }
+
+        /// <summary>
+        /// Refuses a TCP channel when the host has no
+        /// <see cref="TcpForwardRequest"/> handler. Nothing would ever serve
+        /// or close it, so confirming it would leave the client waiting until
+        /// the session ends.
+        /// </summary>
+        private bool RefuseUnhandledTcpChannel(ChannelOpenMessage message)
+        {
+            if (TcpForwardRequest != null)
+                return false;
+
+            Log.Warn($"Refusing channel open ({message.ChannelType}): TCP forwarding is not handled by the host.");
+            SendOpenFailure(message.SenderChannel, ChannelOpenFailureReason.AdministrativelyProhibited,
+                "TCP forwarding is not enabled.");
+            return true;
         }
 
         private void SendOpenFailure(uint senderChannel, ChannelOpenFailureReason reason, string description)

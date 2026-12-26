@@ -239,6 +239,46 @@ namespace FxSsh.Tests.Services
         }
 
         [TestMethod]
+        [DataRow("direct-tcpip")]
+        [DataRow("forwarded-tcpip")]
+        public async Task Tcp_channel_open_is_refused_without_a_TcpForwardRequest_handler(string channelType)
+        {
+            // Until the client's version arrives the session sends its banner
+            // and then plaintext packets, so the reply is readable directly.
+            _ = _session.StartAsync();
+
+            var open = new ChannelOpenMessage();
+            open.Load(TestMessages.Payload(ChannelOpenMessage.MessageNumber)
+                .Write(channelType, Encoding.ASCII)
+                .Write(7u)
+                .Write(0x200000u)
+                .Write(32768u)
+                .Write("example.test", Encoding.ASCII)
+                .Write(80u)
+                .Write("127.0.0.1", Encoding.ASCII)
+                .Write(12345u)
+                .ToByteArray());
+            _connection.HandleMessageCore(open);
+
+            using var stream = new NetworkStream(_clientSocket, ownsSocket: false);
+            var one = new byte[1];
+            do
+                await stream.ReadExactlyAsync(one).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            while (one[0] != (byte)'\n');
+
+            // packet length (4), padding length (1), message number (1),
+            // recipient channel (4), reason code (4).
+            var packet = new byte[14];
+            await stream.ReadExactlyAsync(packet).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(ChannelOpenFailureMessage.MessageNumber, packet[5]);
+            var reader = new SshDataReader(packet.AsMemory(6));
+            Assert.AreEqual(7u, reader.ReadUInt32());
+            Assert.AreEqual((uint)ChannelOpenFailureReason.AdministrativelyProhibited, reader.ReadUInt32());
+
+            _session.Disconnect();
+        }
+
+        [TestMethod]
         public async Task Subsystem_request_also_raises_CommandOpened_for_backward_compatibility()
         {
             // Hosts from before SubsystemRequested decide subsystem requests
