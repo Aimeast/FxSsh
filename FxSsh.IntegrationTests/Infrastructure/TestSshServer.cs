@@ -317,8 +317,14 @@ namespace FxSsh.IntegrationTests.Infrastructure
             args.Channel.EofReceived += (_, _) => forward.OnClose();
             args.Channel.CloseReceived += (_, _) => forward.OnClose();
             forward.DataReceived += async (_, data) => await TrySendChannelDataAsync(args.Channel, data);
+            forward.EofReceived += (_, _) => _ = SendEofAsync(args.Channel);
             forward.CloseReceived += (_, _) => _ = CloseChannelAsync(args.Channel, null);
             forward.Start();
+        }
+
+        private static async Task SendEofAsync(Channel channel)
+        {
+            try { await channel.SendEofAsync().ConfigureAwait(false); } catch { }
         }
 
         private static async Task CloseChannelAsync(Channel channel, uint? exitCode)

@@ -62,6 +62,10 @@ namespace SshServerLoader
         // awaiting Channel.SendDataAsync when that happens, so a zero-copy
         // slice would alias recycled memory.
         public event EventHandler<byte[]> DataReceived;
+        /// <summary>Raised when the target has finished sending; it may still be receiving.</summary>
+        public event EventHandler EofReceived;
+
+        /// <summary>Raised when the connection to the target has ended.</summary>
         public event EventHandler CloseReceived;
 
         public void Start()
@@ -79,6 +83,7 @@ namespace SshServerLoader
                 // the SSH message loop task never blocks on the local TCP peer.
                 var sendTask = SendLoopAsync();
 
+                var targetFinished = false;
                 var bytes = new byte[1024 * 64];
                 while (!_cts.IsCancellationRequested)
                 {
@@ -91,15 +96,26 @@ namespace SshServerLoader
                     catch (SocketException) { break; }
                     catch (ObjectDisposedException) { break; }
 
-                    if (n <= 0) break;
+                    if (n <= 0)
+                    {
+                        targetFinished = true;
+                        break;
+                    }
                     DataReceived?.Invoke(this, bytes.AsSpan(0, n).ToArray());
                 }
-                RaiseClose();
-
-                // Let the send pump flush every queued byte and close the
-                // local send direction before the socket is torn down. Closing
-                // first truncates the tail of the client->target stream.
-                await sendTask;
+                if (targetFinished)
+                {
+                    // Only this direction has ended. Keep delivering the
+                    // client's data until it finishes too, then close.
+                    try { EofReceived?.Invoke(this, EventArgs.Empty); } catch { }
+                    await sendTask;
+                    RaiseClose();
+                }
+                else
+                {
+                    RaiseClose();
+                    await sendTask;
+                }
                 Finish();
             }
             catch

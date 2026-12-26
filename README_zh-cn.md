@@ -265,6 +265,10 @@ static void service_TcpForwardRequest(object sender, TcpRequestArgs e)
     e.Channel.CloseReceived += (ss, ee) => tcp.OnClose();
     e.Channel.ForceClosed += (ss, ee) => tcp.OnClose();
     tcp.DataReceived += async (ss, ee) => await TrySendChannelDataAsync(e.Channel, ee);
+    tcp.EofReceived += async (ss, ee) =>
+    {
+        try { await e.Channel.SendEofAsync(); } catch { }
+    };
     // 等已接受的数据全部成帧后再关闭，避免 CLOSE 超过目标的最后一段响应。
     tcp.CloseReceived += async (ss, ee) =>
     {

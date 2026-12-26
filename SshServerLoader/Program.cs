@@ -213,6 +213,10 @@ TA==
             e.Channel.CloseReceived += (ss, ee) => tcp.OnClose();
             e.Channel.ForceClosed += (ss, ee) => tcp.OnClose();
             tcp.DataReceived += async (ss, ee) => await TrySendChannelDataAsync(e.Channel, ee);
+            tcp.EofReceived += async (ss, ee) =>
+            {
+                try { await e.Channel.SendEofAsync(); } catch { }
+            };
             // Wait for every accepted byte to be framed before CLOSE, so the
             // close cannot overtake the target's final response.
             tcp.CloseReceived += async (ss, ee) =>
