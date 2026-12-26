@@ -368,7 +368,7 @@ namespace FxSsh.Services
                 fwd = new PortForwardingService(address, port,
                     (_, boundPort, originatorIP, originatorPort) =>
                         OpenForwardedChannel(address, boundPort, originatorIP, originatorPort));
-                fwd.Start();
+                fwd.Bind();
             }
             catch
             {
@@ -397,6 +397,10 @@ namespace FxSsh.Services
                     _session.SendMessage(new RequestSuccessMessage());
                 }
             }
+
+            // Only now: a channel opened before the reply would name a port
+            // the peer has not been told about.
+            fwd.BeginAccept();
         }
 
         private void HandleCancelTcpIpForward(GlobalRequestMessage message)

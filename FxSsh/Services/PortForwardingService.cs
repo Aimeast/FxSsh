@@ -88,11 +88,24 @@ namespace FxSsh.Services
         /// </summary>
         public void Start()
         {
+            Bind();
+            BeginAccept();
+        }
+
+        /// <summary>
+        /// Binds the listener without accepting yet, so that the forward reply
+        /// can be sent before any channel is opened. Connections made in the
+        /// meantime wait in the listener's backlog.
+        /// </summary>
+        internal void Bind()
+        {
             _listener.Start();
             BoundPort = (uint)((IPEndPoint)_listener.LocalEndpoint).Port;
             Log.Info($"Forwarding listener bound at {BoundAddress}:{BoundPort}.");
-            _ = AcceptLoopAsync();
         }
+
+        /// <summary>Starts accepting connections on a bound listener.</summary>
+        internal void BeginAccept() => _ = AcceptLoopAsync();
 
         private async Task AcceptLoopAsync()
         {

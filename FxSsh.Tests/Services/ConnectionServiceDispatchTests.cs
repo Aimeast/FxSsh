@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading.Tasks;
 using FxSsh;
+using FxSsh.Logging;
 using FxSsh.Messages;
 using FxSsh.Messages.Connection;
 using FxSsh.Services;
@@ -745,6 +746,47 @@ namespace FxSsh.Tests.Services
             reader.ReadUInt32();
             Assert.AreEqual("localhost", reader.ReadString(Encoding.ASCII));
             Assert.AreEqual(port, reader.ReadUInt32());
+        }
+
+        /// <summary>Connects to the forwarded port as soon as the service logs that it is bound.</summary>
+        private sealed class ConnectWhenBoundSink : ILogSink, IDisposable
+        {
+            private readonly TcpClient _client = new();
+
+            public void Write(LogLevel level, string message, Exception? exception = null)
+            {
+                const string Prefix = "Reverse forward bound at 127.0.0.1:";
+                if (!message.StartsWith(Prefix, StringComparison.Ordinal))
+                    return;
+
+                _client.Connect(IPAddress.Loopback, int.Parse(message.AsSpan(Prefix.Length).TrimEnd('.')));
+                System.Threading.Thread.Sleep(300); // time for an early CHANNEL_OPEN
+            }
+
+            public void Dispose() => _client.Dispose();
+        }
+
+        /// <summary>RFC 4254 section 7.1: for port 0, only the reply tells the peer which port was allocated.</summary>
+        [TestMethod]
+        public async Task Forwarded_channel_opens_only_after_the_forward_reply()
+        {
+            _connection.TcpForwardRequestReceived += (_, e) => e.Accepted = true;
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            using var sink = new ConnectWhenBoundSink();
+            Log.Configure(new LogOptions { Sink = sink });
+            try
+            {
+                _connection.HandleMessageCore(ForwardRequest("127.0.0.1", 0));
+
+                // The peer learns the allocated port from the reply; a channel
+                // for a port it does not know yet would be refused.
+                Assert.AreEqual(RequestSuccessMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+                Assert.AreEqual(ChannelOpenMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+            }
+            finally
+            {
+                Log.Configure(null);
+            }
         }
 
         [TestMethod]
