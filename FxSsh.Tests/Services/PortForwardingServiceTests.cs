@@ -301,6 +301,68 @@ namespace FxSsh.Tests.Services
             service.Dispose();
         }
 
+        /// <summary>
+        /// Starts a listener and connects a TCP client to it, returning once
+        /// the forwarded channel is confirmed.
+        /// </summary>
+        private async Task<(PortForwardingService Service, Socket Client, Channel Channel)> OpenBridgeAsync()
+        {
+            var opened = new TaskCompletionSource<Channel>();
+            var service = StartOnFreePort((_, _, _, _) =>
+            {
+                var channel = new PendingChannel(_connection, 0);
+                opened.TrySetResult(channel);
+                return channel;
+            }, out var port);
+
+            var client = await ConnectAsync(port);
+            var forwarded = await opened.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Delay(300); // let the bridge wire up
+            forwarded.OnConfirmed(1, 2097152, 32768);
+            return (service, client, forwarded);
+        }
+
+        private static async Task<byte[]> ReadToEndAsync(Socket socket)
+        {
+            var received = new List<byte>();
+            var buffer = new byte[1024];
+            int read;
+            while ((read = await socket.ReceiveAsync(buffer, SocketFlags.None).WaitAsync(TimeSpan.FromSeconds(5))) > 0)
+                received.AddRange(buffer.AsSpan(0, read));
+            return received.ToArray();
+        }
+
+        private static async Task WaitUntilAsync(Func<bool> condition, string message)
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (!condition() && DateTime.UtcNow < deadline)
+                await Task.Delay(20);
+            Assert.IsTrue(condition(), message);
+        }
+
+        /// <summary>RFC 4254 section 5.3: EOF means no more data will be sent in that direction.</summary>
+        [TestMethod]
+        public async Task Peer_eof_reaches_the_tcp_client_after_the_data()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            using (client)
+            {
+                forwarded.OnData(new byte[] { 1, 2, 3 });
+                forwarded.OnEof();
+
+                CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, await ReadToEndAsync(client));
+
+                // Only that direction has ended: the client can still send.
+                for (var i = 0; i < 3; i++)
+                {
+                    var window = forwarded.ClientWindowSize;
+                    await client.SendAsync(new byte[] { 4 }, SocketFlags.None);
+                    await WaitUntilAsync(() => forwarded.ClientWindowSize < window, "client data was not forwarded after the peer's EOF");
+                }
+            }
+        }
+
         [TestMethod]
         public async Task Null_factory_drops_the_tcp_connection()
         {

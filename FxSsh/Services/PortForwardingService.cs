@@ -315,7 +315,25 @@ namespace FxSsh.Services
                 _ = CompleteAfterAsync(pending);
             };
 
-            var sendTask = SendLoopAsync(sendQueue, socket);
+            channel.EofReceived += (_, _) =>
+            {
+                Task pending;
+                lock (sendLocker)
+                    pending = pendingSend;
+
+                _ = CompleteAfterAsync(pending);
+            };
+
+            async Task PumpToSocketAsync()
+            {
+                await SendLoopAsync(sendQueue, socket).ConfigureAwait(false);
+
+                // Pass the end of the peer's data on as a FIN. The client may
+                // still be sending, so the other direction stays open.
+                try { socket.Shutdown(SocketShutdown.Send); } catch { }
+            }
+
+            var sendTask = PumpToSocketAsync();
 
             // Socket -> channel pump. The receive buffer is rented from the
             // SSH packet pool and returned once the pump ends, so a server
@@ -325,7 +343,9 @@ namespace FxSsh.Services
             var buf = SshBuffers.Packets.Rent(ReadBufferSize);
             try
             {
-                while (socket.Connected && !_cts.IsCancellationRequested)
+                // Socket.Connected is false once the send side is shut down, so
+                // the end of the stream is left for ReceiveAsync to report.
+                while (!_cts.IsCancellationRequested)
                 {
                     int n;
                     try
