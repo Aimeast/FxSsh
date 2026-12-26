@@ -612,6 +612,35 @@ namespace FxSsh.IntegrationTests.Integration
         }
 
         [IntegrationTestMethod]
+        public async Task Local_forward_refused_by_the_host_ends_the_client()
+        {
+            IntegrationGuard.RequireSshClient();
+            await using var server = await TestSshServer.StartAsync();
+            server.RefuseTcpForwards = true;
+            var key = OpenSshClient.GenerateKeyPair(_tempDir);
+            server.AcceptedFingerprints.Add("*");
+
+            // -W ties the client's lifetime to its one forwarded channel.
+            var ssh = OpenSshClient.StartSsh(
+                $"{OpenSshClient.CommonOptions(server.Port, key)} -o BatchMode=yes " +
+                $"-W 127.0.0.1:{GetFreePort()} {OpenSshClient.Target(TestSshServer.Username)}");
+
+            var sshOutput = ssh.StandardOutput.ReadToEndAsync();
+            var sshError = ssh.StandardError.ReadToEndAsync();
+
+            try
+            {
+                await ssh.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+                Assert.IsTrue(server.TcpForwardRefused, "the client never asked for the forward");
+            }
+            finally
+            {
+                try { ssh.Kill(entireProcessTree: true); } catch { }
+                try { await Task.WhenAll(sshOutput, sshError).WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+            }
+        }
+
+        [IntegrationTestMethod]
         public async Task Local_forward_propagates_a_half_closed_stream()
         {
             IntegrationGuard.RequireSshClient();

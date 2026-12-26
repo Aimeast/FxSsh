@@ -50,6 +50,11 @@ namespace FxSsh.IntegrationTests.Infrastructure
 
         public bool ReadOnlySftp { get; set; }
 
+        /// <summary>Refuses TCP forwards the way the SshServerLoader sample does.</summary>
+        public bool RefuseTcpForwards { get; set; }
+
+        public bool TcpForwardRefused { get; private set; }
+
         // Seconds of idle before the server starts keepalive probing (0 =
         // disabled). Applied per session when a connection is accepted.
         public int KeepaliveIdleSeconds { get; set; }
@@ -306,6 +311,13 @@ namespace FxSsh.IntegrationTests.Infrastructure
 
         private void OnTcpForwardRequest(TcpRequestArgs args)
         {
+            if (RefuseTcpForwards)
+            {
+                TcpForwardRefused = true;
+                args.Channel.SendClose();
+                return;
+            }
+
             // Handles direct-tcpip channels (-L) and forwarded-tcpip channels
             // opened after an accepted -R global request: everything is local
             // in tests, so both bridge to the requested host:port.
