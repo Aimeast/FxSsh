@@ -755,19 +755,31 @@ namespace FxSsh.Services
             if (Log.IsEnabled(LogLevel.Trace))
                 Log.Trace($"Channel {ServerChannelId} received {data.Length} bytes.");
 
-            // RFC 4254 section 5.2: the peer must not exceed the maximum
-            // packet size or the receive window it was granted. Both are
-            // enforced before the payload reaches any service.
-            if (data.Length > ServerMaxPacketSize)
-            {
-                throw new SshConnectionException(
-                    string.Format("Channel data packet of {0} bytes exceeds the maximum of {1}.", data.Length, ServerMaxPacketSize),
-                    DisconnectReason.ProtocolError);
-            }
-            ServerAttemptAdjustWindow((uint)data.Length);
+            ConsumeWindow(data.Length);
 
             LeaseReceived?.Invoke(this, lease);
             DataReceived?.Invoke(this, data);
+        }
+
+        /// <summary>Accounts for received data that no service consumes.</summary>
+        internal void DiscardData(int length)
+        {
+            Log.Debug($"Channel {ServerChannelId} discarded {length} bytes of extended data.");
+            ConsumeWindow(length);
+        }
+
+        private void ConsumeWindow(int length)
+        {
+            // RFC 4254 section 5.2: the peer must not exceed the maximum
+            // packet size or the receive window it was granted. Both are
+            // enforced before the payload reaches any service.
+            if (length > ServerMaxPacketSize)
+            {
+                throw new SshConnectionException(
+                    string.Format("Channel data packet of {0} bytes exceeds the maximum of {1}.", length, ServerMaxPacketSize),
+                    DisconnectReason.ProtocolError);
+            }
+            ServerAttemptAdjustWindow((uint)length);
         }
 
         internal void OnEof()

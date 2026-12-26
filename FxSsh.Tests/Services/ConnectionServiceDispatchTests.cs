@@ -868,6 +868,27 @@ namespace FxSsh.Tests.Services
             Assert.AreEqual(ChannelFailureMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
         }
 
+        /// <summary>RFC 4254 section 5.2: extended data consumes the same window as ordinary data.</summary>
+        [TestMethod]
+        public async Task Extended_data_is_discarded_but_replenishes_the_window()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            _connection.HandleMessageCore(OpenSessionMessage());
+            Assert.AreEqual(ChannelOpenConfirmationMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+
+            // Just over half the window, the point at which it is topped up.
+            Assert.IsTrue(MessageRegistry.TryCreate(ChannelExtendedDataMessage.MessageNumber, out var message));
+            message.Load(TestMessages.Payload(ChannelExtendedDataMessage.MessageNumber)
+                .Write(0u)
+                .Write(1u)
+                .WriteBinary(new byte[32 * 1024])
+                .ToByteArray());
+            for (var i = 0; i < 33; i++)
+                _connection.HandleMessageCore((ConnectionServiceMessage)message);
+
+            Assert.AreEqual(ChannelWindowAdjustMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
         [TestMethod]
         public void HandleMessageCore_rejects_null()
         {

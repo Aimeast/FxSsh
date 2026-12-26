@@ -246,6 +246,7 @@ namespace FxSsh.Services
                 case ChannelOpenConfirmationMessage m: HandleMessage(m); break;
                 case ChannelOpenFailureMessage m: HandleMessage(m); break;
                 case ChannelDataMessage m: HandleMessage(m); break;
+                case ChannelExtendedDataMessage m: HandleMessage(m); break;
                 case ChannelWindowAdjustMessage m: HandleMessage(m); break;
                 case ChannelEofMessage m: HandleMessage(m); break;
                 case ChannelCloseMessage m: HandleMessage(m); break;
@@ -722,6 +723,11 @@ namespace FxSsh.Services
                 return;
             }
             channel.OnData(message.DataLease ?? ChannelDataLease.Wrap(message.Data));
+        }
+
+        private void HandleMessage(ChannelExtendedDataMessage message)
+        {
+            FindChannelByServerIdOrNull<Channel>(message.RecipientChannel)?.DiscardData(message.DataLength);
         }
 
         private void HandleMessage(ChannelWindowAdjustMessage message)

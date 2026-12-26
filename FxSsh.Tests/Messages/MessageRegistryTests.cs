@@ -31,6 +31,7 @@ namespace FxSsh.Tests.Messages
             (ChannelOpenFailureMessage.MessageNumber, typeof(ChannelOpenFailureMessage)),
             (ChannelWindowAdjustMessage.MessageNumber, typeof(ChannelWindowAdjustMessage)),
             (ChannelDataMessage.MessageNumber, typeof(ChannelDataMessage)),
+            (ChannelExtendedDataMessage.MessageNumber, typeof(ChannelExtendedDataMessage)),
             (ChannelEofMessage.MessageNumber, typeof(ChannelEofMessage)),
             (ChannelCloseMessage.MessageNumber, typeof(ChannelCloseMessage)),
             (ChannelRequestMessage.MessageNumber, typeof(ChannelRequestMessage)),
@@ -53,9 +54,8 @@ namespace FxSsh.Tests.Messages
         public void TryCreate_returns_false_for_unregistered_or_outbound_numbers()
         {
             // 6/51/52/60/10/11 are
-            // server -> client messages a server never receives, 95 is
-            // unassigned, 99/100 are channel replies.
-            byte[] unregistered = { 6, 10, 11, 51, 52, 60, 95, 99, 100 };
+            // server -> client messages a server never receives, 99/100 are channel replies.
+            byte[] unregistered = { 6, 10, 11, 51, 52, 60, 99, 100 };
 
             foreach (var number in unregistered)
             {

@@ -46,6 +46,7 @@ namespace FxSsh.Messages
             [ChannelOpenFailureMessage.MessageNumber] = () => new ChannelOpenFailureMessage(),
             [ChannelWindowAdjustMessage.MessageNumber] = () => new ChannelWindowAdjustMessage(),
             [ChannelDataMessage.MessageNumber] = () => new ChannelDataMessage(),
+            [ChannelExtendedDataMessage.MessageNumber] = () => new ChannelExtendedDataMessage(),
             [ChannelEofMessage.MessageNumber] = () => new ChannelEofMessage(),
             [ChannelCloseMessage.MessageNumber] = () => new ChannelCloseMessage(),
             [ChannelRequestMessage.MessageNumber] = () => new ChannelRequestMessage(),
