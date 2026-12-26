@@ -258,7 +258,10 @@ static void service_TcpForwardRequest(object sender, TcpRequestArgs e)
     var allow = true;  // func(e.Host, e.Port, e.AttachedUserAuthArgs);
 
     if (!allow)
+    {
+        e.Channel.SendClose();
         return;
+    }
 
     var tcp = new TcpForwardService(e.Host, e.Port, e.OriginatorIP, e.OriginatorPort);
     // Channel.DataReceived hands a transient view over a pooled receive

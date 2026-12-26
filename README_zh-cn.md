@@ -255,7 +255,10 @@ static void service_TcpForwardRequest(object sender, TcpRequestArgs e)
     var allow = true;  // func(e.Host, e.Port, e.AttachedUserAuthArgs);
 
     if (!allow)
+    {
+        e.Channel.SendClose();
         return;
+    }
 
     var tcp = new TcpForwardService(e.Host, e.Port, e.OriginatorIP, e.OriginatorPort);
     // Channel.DataReceived 传入的是池化接收缓冲的临时视图：仅在同步回调内

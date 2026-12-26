@@ -205,7 +205,10 @@ TA==
             var allow = true;  // func(e.Host, e.Port, e.AttachedUserAuthArgs);
 
             if (!allow)
+            {
+                e.Channel.SendClose();
                 return;
+            }
 
             var tcp = new TcpForwardService(e.Host, e.Port, e.OriginatorIP, e.OriginatorPort);
             e.Channel.DataReceived += (ss, ee) => tcp.OnData(ee);
