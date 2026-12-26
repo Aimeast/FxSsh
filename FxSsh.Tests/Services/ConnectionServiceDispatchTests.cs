@@ -789,6 +789,85 @@ namespace FxSsh.Tests.Services
             }
         }
 
+        /// <summary>RFC 4254 section 5.4: a request with want_reply gets SUCCESS or FAILURE.</summary>
+        [TestMethod]
+        public async Task Agent_forwarding_request_is_answered_when_a_reply_is_wanted()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            _connection.HandleMessageCore(OpenSessionMessage());
+            Assert.AreEqual(ChannelOpenConfirmationMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+
+            _connection.HandleMessageCore(LoadChannelRequest("auth-agent-req@openssh.com", wantReply: true));
+
+            Assert.AreEqual(ChannelFailureMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        /// <summary>RFC 4254 section 5.4: a request with want_reply=false must not get a reply.</summary>
+        [TestMethod]
+        public async Task Putty_window_probe_without_want_reply_gets_no_reply()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            _connection.HandleMessageCore(OpenSessionMessage());
+            Assert.AreEqual(ChannelOpenConfirmationMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+
+            _connection.HandleMessageCore(LoadChannelRequest("winadj@putty.projects.tartarus.org", wantReply: false));
+            _connection.HandleMessageCore(LoadChannelRequest("keepalive@openssh.com", wantReply: true));
+
+            Assert.AreEqual(ChannelSuccessMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        /// <summary>RFC 4254 section 5.4: a request with want_reply gets FAILURE on a non-session channel.</summary>
+        [TestMethod]
+        public async Task Session_request_on_a_forwarded_channel_answers_failure_when_want_reply_is_set()
+        {
+            _connection.TcpForwardRequestReceived += (_, e) => e.Accepted = true;
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            _connection.HandleMessageCore(ForwardRequest("127.0.0.1", 0));
+            var reply = await peer.ReadPayloadAsync();
+            Assert.AreEqual(RequestSuccessMessage.MessageNumber, reply[0]);
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, (int)BinaryPrimitives.ReadUInt32BigEndian(reply.AsSpan(1)));
+            Assert.AreEqual(ChannelOpenMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+            _connection.HandleMessageCore(new ChannelOpenConfirmationMessage
+            {
+                RecipientChannel = 0,
+                SenderChannel = 5,
+                InitialWindowSize = 0x200000,
+                MaximumPacketSize = 32768,
+            });
+
+            _connection.HandleMessageCore(LoadChannelRequest("simple@putty.projects.tartarus.org", wantReply: true));
+            Assert.AreEqual(ChannelFailureMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+
+            _connection.HandleMessageCore(LoadChannelRequest("shell", wantReply: true));
+            Assert.AreEqual(ChannelFailureMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        /// <summary>RFC 4254 section 5.4: an unrecognized request with want_reply gets FAILURE, on any channel type.</summary>
+        [TestMethod]
+        public async Task Putty_window_probe_is_answered_on_a_forwarded_channel()
+        {
+            _connection.TcpForwardRequestReceived += (_, e) => e.Accepted = true;
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            _connection.HandleMessageCore(ForwardRequest("127.0.0.1", 0));
+            var reply = await peer.ReadPayloadAsync();
+            Assert.AreEqual(RequestSuccessMessage.MessageNumber, reply[0]);
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, (int)BinaryPrimitives.ReadUInt32BigEndian(reply.AsSpan(1)));
+            Assert.AreEqual(ChannelOpenMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+            _connection.HandleMessageCore(new ChannelOpenConfirmationMessage
+            {
+                RecipientChannel = 0,
+                SenderChannel = 5,
+                InitialWindowSize = 0x200000,
+                MaximumPacketSize = 32768,
+            });
+
+            _connection.HandleMessageCore(LoadChannelRequest("winadj@putty.projects.tartarus.org", wantReply: true));
+
+            Assert.AreEqual(ChannelFailureMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
         [TestMethod]
         public void HandleMessageCore_rejects_null()
         {

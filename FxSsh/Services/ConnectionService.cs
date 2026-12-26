@@ -625,19 +625,28 @@ namespace FxSsh.Services
                     break;
                 case "simple@putty.projects.tartarus.org":
                     //https://tartarus.org/~simon/putty-snapshots/htmldoc/AppendixF.html
-                    if (message.WantReply
-                        && TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var simpleChannel))
+                    if (TryFindSessionChannelForRequest(message, out var simpleChannel) && message.WantReply)
                     {
                         _session.SendMessage(new ChannelSuccessMessage { RecipientChannel = simpleChannel.ClientChannelId });
                     }
                     break;
                 case "winadj@putty.projects.tartarus.org":
                     //https://tartarus.org/~simon/putty-snapshots/htmldoc/AppendixF.html
-                    if (TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var winAdjChannel))
+                    if (message.WantReply
+                        && TryFindChannelByServerId<Channel>(message.RecipientChannel, out var winAdjChannel))
+                    {
                         _session.SendMessage(new ChannelFailureMessage { RecipientChannel = winAdjChannel.ClientChannelId });
+                    }
                     break;
                 case "auth-agent-req@openssh.com":
                     // https://github.com/openssh/openssh-portable/blob/V_8_0_P1/session.c#L2225
+                    // Agent forwarding is not supported. Replies are matched by
+                    // order, so a missing one would misalign those that follow.
+                    if (message.WantReply
+                        && TryFindChannelByServerId<Channel>(message.RecipientChannel, out var agentChannel))
+                    {
+                        _session.SendMessage(new ChannelFailureMessage { RecipientChannel = agentChannel.ClientChannelId });
+                    }
                     break;
                 case "keepalive@openssh.com":
                     // OpenSSH liveness probe sent on a specific channel rather
@@ -671,7 +680,7 @@ namespace FxSsh.Services
 
         private void HandleMessage(EnvMessage message)
         {
-            if (!TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var channel))
+            if (!TryFindSessionChannelForRequest(message, out var channel))
                 return;
 
             EnvReceived?.Invoke(this, new EnvironmentArgs(channel, message.Name, message.Value, _auth));
@@ -682,7 +691,7 @@ namespace FxSsh.Services
 
         private void HandleMessage(PtyRequestMessage message)
         {
-            if (!TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var channel))
+            if (!TryFindSessionChannelForRequest(message, out var channel))
                 return;
 
             PtyReceived?.Invoke(this,
@@ -836,7 +845,7 @@ namespace FxSsh.Services
 
         private void HandleMessage(ShellRequestMessage message)
         {
-            if (!TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var channel))
+            if (!TryFindSessionChannelForRequest(message, out var channel))
                 return;
 
             Log.Info($"Shell requested on channel {channel.ServerChannelId}.");
@@ -852,7 +861,7 @@ namespace FxSsh.Services
 
         private void HandleMessage(CommandRequestMessage message)
         {
-            if (!TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var channel))
+            if (!TryFindSessionChannelForRequest(message, out var channel))
                 return;
 
             Log.Info($"Exec requested on channel {channel.ServerChannelId}: \"{message.Command}\".");
@@ -868,7 +877,7 @@ namespace FxSsh.Services
 
         private void HandleMessage(SubsystemRequestMessage message)
         {
-            if (!TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var channel))
+            if (!TryFindSessionChannelForRequest(message, out var channel))
                 return;
 
             Log.Info($"Subsystem requested on channel {channel.ServerChannelId}: {message.Name}.");
@@ -897,7 +906,7 @@ namespace FxSsh.Services
 
         private void HandleMessage(WindowChangeMessage message)
         {
-            if (!TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var channel))
+            if (!TryFindSessionChannelForRequest(message, out var channel))
                 return;
 
             channel.OnWindowChange(new WindowChangeArgs(channel, message.WidthColumns, message.HeightRows, message.WidthPixels, message.HeightPixels));
@@ -906,6 +915,23 @@ namespace FxSsh.Services
             // section 6.7 allows a client to request an acknowledgement.
             if (message.WantReply)
                 _session.SendMessage(new ChannelSuccessMessage { RecipientChannel = channel.ClientChannelId });
+        }
+
+        /// <summary>
+        /// Looks up a <see cref="SessionChannel"/> for a session-only channel
+        /// request. If the id refers to another channel type (such as a
+        /// forwarded TCP channel) and <see cref="ChannelRequestMessage.WantReply"/>
+        /// is set, answers FAILURE so reply ordering stays aligned.
+        /// </summary>
+        private bool TryFindSessionChannelForRequest(ChannelRequestMessage message, out SessionChannel channel)
+        {
+            if (TryFindChannelByServerId(message.RecipientChannel, out channel))
+                return true;
+
+            if (message.WantReply && TryFindChannelByServerId<Channel>(message.RecipientChannel, out var other))
+                _session.SendMessage(new ChannelFailureMessage { RecipientChannel = other.ClientChannelId });
+
+            return false;
         }
 
         /// <summary>
