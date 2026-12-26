@@ -29,8 +29,10 @@ namespace FxSsh.Services
     public sealed class PortForwardingService : IDisposable
     {
         private readonly IPEndPoint _endpoint;
+        private readonly IPAddress _ipv6Address;
         private readonly Func<string, uint, string, uint, Channel> _openForwardedChannel;
         private readonly TcpListener _listener;
+        private TcpListener _ipv6Listener;
         private readonly CancellationTokenSource _cts = new();
         private readonly List<(Channel channel, Socket socket)> _bridges = [];
         private readonly object _bridgeLocker = new();
@@ -55,7 +57,8 @@ namespace FxSsh.Services
         /// Initializes a new instance of the <see cref="PortForwardingService"/> class
         /// for one reverse-forwarded (address, port) endpoint.
         /// </summary>
-        /// <param name="address">Bind address as requested by the peer. Empty/null selects IPv4Any and "localhost" selects the IPv4 loopback address.</param>
+        /// <param name="address">Bind address as requested by the peer. Empty/null selects every address and "localhost" every
+        /// loopback address, on IPv4 and, where available, IPv6.</param>
         /// <param name="port">Bind port. 0 lets the OS choose; the chosen port is exposed via BoundPort.</param>
         /// <param name="openForwardedChannel">Factory that opens an outbound forwarded-tcpip channel
         /// and returns the Channel handle. Receives (boundAddress, boundPort, originatorIP, originatorPort).</param>
@@ -68,11 +71,14 @@ namespace FxSsh.Services
             _openForwardedChannel = openForwardedChannel
                 ?? throw new ArgumentNullException(nameof(openForwardedChannel));
 
-            var ip = address switch
+            // The two symbolic addresses cover both protocol families; an
+            // explicit one, including 0.0.0.0, covers only its own.
+            (var ip, _ipv6Address) = address switch
             {
-                null or "" => IPAddress.Any,
-                _ when address.Equals("localhost", StringComparison.OrdinalIgnoreCase) => IPAddress.Loopback,
-                _ => IPAddress.Parse(address),
+                null or "" => (IPAddress.Any, IPAddress.IPv6Any),
+                _ when address.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                    => (IPAddress.Loopback, IPAddress.IPv6Loopback),
+                _ => (IPAddress.Parse(address), null),
             };
             _endpoint = new IPEndPoint(ip, (int)port);
             BoundAddress = ip.ToString();
@@ -102,12 +108,41 @@ namespace FxSsh.Services
             _listener.Start();
             BoundPort = (uint)((IPEndPoint)_listener.LocalEndpoint).Port;
             Log.Info($"Forwarding listener bound at {BoundAddress}:{BoundPort}.");
+
+            if (_ipv6Address != null && Socket.OSSupportsIPv6)
+                BindIPv6();
+        }
+
+        /// <summary>
+        /// Listens on the same port over IPv6. A host without a usable IPv6
+        /// address, or with the port taken there, still forwards over IPv4.
+        /// </summary>
+        private void BindIPv6()
+        {
+            var listener = new TcpListener(_ipv6Address, (int)BoundPort);
+            try
+            {
+                listener.Server.DualMode = false;
+                listener.Start();
+                _ipv6Listener = listener;
+                Log.Info($"Forwarding listener bound at [{_ipv6Address}]:{BoundPort}.");
+            }
+            catch (SocketException ex)
+            {
+                listener.Dispose();
+                Log.Warn($"Forwarding listener could not bind [{_ipv6Address}]:{BoundPort}: {ex.Message}");
+            }
         }
 
         /// <summary>Starts accepting connections on a bound listener.</summary>
-        internal void BeginAccept() => _ = AcceptLoopAsync();
+        internal void BeginAccept()
+        {
+            _ = AcceptLoopAsync(_listener);
+            if (_ipv6Listener != null)
+                _ = AcceptLoopAsync(_ipv6Listener);
+        }
 
-        private async Task AcceptLoopAsync()
+        private async Task AcceptLoopAsync(TcpListener listener)
         {
             try
             {
@@ -116,7 +151,7 @@ namespace FxSsh.Services
                     Socket client;
                     try
                     {
-                        client = await _listener.AcceptSocketAsync(_cts.Token);
+                        client = await listener.AcceptSocketAsync(_cts.Token);
                     }
                     catch (OperationCanceledException) { break; }
                     catch (ObjectDisposedException) { break; }
@@ -534,6 +569,7 @@ namespace FxSsh.Services
             Log.Debug($"Forwarding listener {BoundAddress}:{BoundPort} stopping.");
             _cts.Cancel();
             try { _listener.Stop(); } catch { }
+            try { _ipv6Listener?.Stop(); } catch { }
 
             lock (_bridgeLocker)
             {

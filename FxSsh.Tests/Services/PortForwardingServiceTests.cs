@@ -491,6 +491,30 @@ namespace FxSsh.Tests.Services
             }
         }
 
+        /// <summary>RFC 4254 section 7.1: "localhost" and "" cover every supported protocol family.</summary>
+        [TestMethod]
+        public async Task Localhost_listener_accepts_ipv4_and_ipv6()
+        {
+            if (!Socket.OSSupportsIPv6)
+                Assert.Inconclusive("IPv6 is not available");
+
+            var opened = System.Threading.Channels.Channel.CreateUnbounded<string>();
+            using var service = new PortForwardingService("localhost", 0, (_, _, originator, _) =>
+            {
+                opened.Writer.TryWrite(originator);
+                return null!;
+            });
+            service.Start();
+
+            foreach (var address in new[] { IPAddress.Loopback, IPAddress.IPv6Loopback })
+            {
+                using var client = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                await client.ConnectAsync(address, (int)service.BoundPort).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.AreEqual(address.ToString(),
+                    await opened.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+        }
+
         [TestMethod]
         public async Task Null_factory_drops_the_tcp_connection()
         {
