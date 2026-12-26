@@ -219,7 +219,7 @@ jobs:
     name: Publish coverage report
     runs-on: ubuntu-latest
     needs: coverage
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && github.repository == 'Aimeast/FxSsh'
     permissions:
       pages: write
       id-token: write
