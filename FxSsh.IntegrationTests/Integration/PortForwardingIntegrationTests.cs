@@ -88,14 +88,17 @@ namespace FxSsh.IntegrationTests.Integration
             Exception? lastError = null;
             while (DateTime.UtcNow < deadline)
             {
+                var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 try
                 {
-                    var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                     await socket.ConnectAsync(IPAddress.Loopback, port).WaitAsync(TimeSpan.FromSeconds(1));
                     return socket;
                 }
                 catch (Exception ex)
                 {
+                    // An attempt that timed out could still connect later, and
+                    // take the place of the one the test uses.
+                    socket.Dispose();
                     lastError = ex;
                     await Task.Delay(250);
                 }
