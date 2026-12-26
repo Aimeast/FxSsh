@@ -133,6 +133,28 @@ namespace FxSsh.Tests.Keys
         }
 
         [TestMethod]
+        public void EcdsaKey_signatures_use_minimal_mpints()
+        {
+            // PuTTY-based clients reject a padded r or s. Almost half of all
+            // nistp521 signatures have a component with a spare leading zero,
+            // so 64 signatures cannot all avoid the case by luck.
+            var key = new EcdsaKey("nistp521", NewEcdsaPem("nistp521"));
+            for (var i = 0; i < 64; i++)
+            {
+                var data = BitConverter.GetBytes(i);
+                var signature = key.SignData(data);
+                var reader = new SshDataReader(signature);
+                foreach (var name in new[] { "r", "s" })
+                {
+                    var mpint = reader.ReadBinary();
+                    Assert.IsFalse(mpint[0] == 0 && (mpint[1] & 0x80) == 0,
+                        $"signature {i}: {name} has an unnecessary leading zero");
+                }
+                Assert.IsTrue(key.VerifyData(data, signature));
+            }
+        }
+
+        [TestMethod]
         public void EcdsaKey_rejects_unknown_curves()
         {
             Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new EcdsaKey("curve25519", string.Empty));
