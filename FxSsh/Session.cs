@@ -302,9 +302,10 @@ namespace FxSsh
         /// <param name="externalToken">Cancel to tear the session down. Optional.</param>
         public async Task StartAsync(CancellationToken externalToken = default)
         {
-            if (!_socket.Connected)
+            if (_disconnected || _socket is not { Connected: true })
             {
-                // The socket died before the session started. Run the normal
+                // The socket died, or the host disconnected the session (which
+                // clears _socket), before the session started. Run the normal
                 // teardown so services are closed and Disconnected fires
                 // instead of leaving a half-constructed session behind.
                 await DisconnectAsync(DisconnectReason.ConnectionLost, "Socket is not connected.").ConfigureAwait(false);
@@ -1203,8 +1204,11 @@ namespace FxSsh
             ConsiderReExchange();
 
             // Any inbound frame proves the link is alive; refresh the keepalive
-            // idle clock so probing does not fire while the peer is active.
+            // idle clock so probing does not fire while the peer is active,
+            // and forget missed probes: a peer that ignores them but keeps
+            // sending is not dead.
             _lastActivity?.Restart();
+            Volatile.Write(ref _missedProbes, 0);
 
             return message;
         }
@@ -1699,6 +1703,7 @@ namespace FxSsh
                 case NewKeysMessage m: HandleMessage(m); break;
                 case ExtInfoMessage m: HandleMessage(m); break;
                 case UnimplementedMessage m: HandleMessage(m); break;
+                case DebugMessage: break;
                 case GlobalRequestMessage m: HandleMessage(m); break;
                 case RequestSuccessMessage m: HandleMessage(m); break;
                 case RequestFailureMessage m: HandleMessage(m); break;
@@ -2109,7 +2114,8 @@ namespace FxSsh
         /// has been idle (no inbound or outbound traffic) for <paramref name="idle"/>,
         /// the server sends a keepalive@openssh.com global request every
         /// <paramref name="idle"/> interval. Once three consecutive probes
-        /// have gone unanswered the session is torn down. Pass a non-positive
+        /// have gone out without any packet arriving from the peer the
+        /// session is torn down. Pass a non-positive
         /// value to disable probing. Calling this before the session is
         /// established is allowed; the idle clock starts immediately.
         /// </summary>
@@ -2151,7 +2157,9 @@ namespace FxSsh
                 && (period <= TimeSpan.Zero || _inactivityTimeout < period))
                 period = _inactivityTimeout;
 
-            if (period <= TimeSpan.Zero)
+            // Teardown has already released the timer; one created after that
+            // would never be disposed.
+            if (period <= TimeSpan.Zero || _disconnected)
             {
                 _lifecycleTimer?.Dispose();
                 _lifecycleTimer = null;

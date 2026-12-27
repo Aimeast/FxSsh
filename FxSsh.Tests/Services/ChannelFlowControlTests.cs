@@ -1,8 +1,10 @@
 ﻿using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using FxSsh;
 using FxSsh.Messages.Connection;
@@ -129,6 +131,160 @@ namespace FxSsh.Tests.Services
             channel.ForceClose();
 
             await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+
+        /// <summary>RFC 4254 section 5.3: each party sends CLOSE once, and nothing follows it.</summary>
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task Deferred_eof_or_close_is_sent_only_once(bool close)
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+
+            var channel = new PendingChannel(_connection, 1000);
+            if (close)
+                channel.SendClose();
+            else
+                channel.SendEof();
+            channel.OnConfirmed(1, 100, 32768);
+            channel.ClientAdjustWindow(10);
+            channel.ClientAdjustWindow(10);
+            _session.SendMessage(new ChannelSuccessMessage { RecipientChannel = 1 }); // end marker
+
+            var expected = close ? ChannelCloseMessage.MessageNumber : ChannelEofMessage.MessageNumber;
+            Assert.AreEqual(expected, (await peer.ReadPayloadAsync())[0]);
+            Assert.AreEqual(ChannelSuccessMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        /// <summary>RFC 4254 section 5.3: a received CLOSE must be answered with a CLOSE.</summary>
+        [TestMethod]
+        public async Task Peer_close_releases_a_send_parked_on_a_zero_window()
+        {
+            // No window adjust can follow the peer's CLOSE, so the parked send
+            // would otherwise wait forever and keep our own CLOSE behind it.
+            var channel = new SessionChannel(_connection, 1, 100, 32768, 1000);
+            var parked = channel.SendDataAsync(new byte[150]);
+            await Task.Delay(100);
+            Assert.IsFalse(parked.IsCompleted);
+
+            channel.OnClose();
+
+            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => parked.WaitAsync(TimeSpan.FromSeconds(5)));
+            await channel.SendCloseAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsTrue(channel.IsForceClosed);
+        }
+
+        /// <summary>RFC 4254 section 5.3: a received CLOSE must be answered with a CLOSE.</summary>
+        [TestMethod]
+        public void Peer_close_releases_a_close_deferred_behind_undeliverable_data()
+        {
+            var channel = new PendingChannel(_connection, 1000);
+            channel.SendData(new byte[150]);
+            channel.OnConfirmed(1, 100, 32768);
+            channel.SendClose();
+            Assert.IsFalse(channel.ServerClosed, "the close waits for the queued data");
+
+            channel.OnClose();
+
+            Assert.IsTrue(channel.IsForceClosed);
+        }
+
+        /// <summary>RFC 4254 section 5.3: CLOSE is the last message a party sends on a channel.</summary>
+        [TestMethod]
+        public async Task Nothing_is_sent_on_a_channel_after_its_close()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            var channel = new SessionChannel(_connection, 1, 1000, 32768, 1000);
+
+            channel.SendClose();
+            channel.SendEof();
+            try { channel.SendData(new byte[10]); } catch (ObjectDisposedException) { }
+            _session.SendMessage(new ChannelSuccessMessage { RecipientChannel = 1 }); // end marker
+
+            Assert.AreEqual(ChannelCloseMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+            Assert.AreEqual(ChannelSuccessMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        [TestMethod]
+        public void SendData_throws_after_a_deferred_close()
+        {
+            var pre = new PendingChannel(_connection, 1000);
+            pre.SendClose();
+            Assert.ThrowsExactly<ObjectDisposedException>(() => pre.SendData(new byte[10]));
+
+            var post = new PendingChannel(_connection, 1001);
+            post.SendData(new byte[150]);
+            post.OnConfirmed(2, 100, 32768);
+            post.SendClose();
+            Assert.ThrowsExactly<ObjectDisposedException>(() => post.SendData(new byte[10]));
+        }
+
+        [TestMethod]
+        public void OnClose_invokes_ForceClosed_without_holding_window_lock()
+        {
+            var channel = new PendingChannel(_connection, 1000);
+            channel.SendData(new byte[150]);
+            channel.OnConfirmed(1, 100, 32768);
+            channel.SendClose();
+
+            var lockFree = false;
+            channel.ForceClosed += (_, _) =>
+            {
+                lockFree = Task.Run(() => channel.ClientAdjustWindow(1)).Wait(TimeSpan.FromSeconds(2));
+            };
+
+            channel.OnClose();
+
+            Assert.IsTrue(lockFree, "ForceClosed must not run while _windowLocker is held");
+            Assert.IsTrue(channel.IsForceClosed);
+        }
+
+        /// <summary>RFC 4254 section 5.3: an EOF must not follow the CLOSE of the same channel.</summary>
+        [TestMethod]
+        public async Task Close_cannot_overtake_a_deferred_eof()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            var channel = new PendingChannel(_connection, 1000);
+            channel.SendEof();
+
+            // Hold up every send, so the EOF is stuck on its way out.
+            var sendLock = typeof(Session)
+                .GetField("_locker", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .GetValue(_session)!;
+            Task confirm, close;
+            lock (sendLock)
+            {
+                confirm = Task.Run(() => channel.OnConfirmed(1, 1000, 32768));
+                Assert.IsTrue(SpinWait.SpinUntil(() => channel.ServerMarkedEof, TimeSpan.FromSeconds(5)));
+                close = Task.Run(() => channel.SendClose());
+                Assert.IsFalse(SpinWait.SpinUntil(() => channel.ServerClosed, TimeSpan.FromMilliseconds(300)),
+                    "the channel closed while its EOF was still unsent");
+            }
+
+            await Task.WhenAll(confirm, close).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(ChannelEofMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+            Assert.AreEqual(ChannelCloseMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        /// <summary>
+        /// RFC 4254 section 5.2: an adjust adds to the window. The receive loop
+        /// handles it at once, so it can overtake the queued confirmation.
+        /// </summary>
+        [TestMethod]
+        public async Task Window_adjust_handled_before_the_confirmation_only_adds_credit()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            var channel = new PendingChannel(_connection, 1000);
+            channel.SendClose();
+
+            channel.ClientAdjustWindow(50);
+            Assert.IsFalse(channel.ServerClosed, "closed before the peer's channel id was known");
+
+            channel.OnConfirmed(7, 100, 32768);
+            Assert.AreEqual(150u, channel.ClientWindowSize);
+            var close = await peer.ReadPayloadAsync();
+            Assert.AreEqual(ChannelCloseMessage.MessageNumber, close[0]);
+            Assert.AreEqual(7u, BinaryPrimitives.ReadUInt32BigEndian(close.AsSpan(1)));
         }
 
         [TestMethod]

@@ -29,8 +29,10 @@ namespace FxSsh.Services
     public sealed class PortForwardingService : IDisposable
     {
         private readonly IPEndPoint _endpoint;
+        private readonly IPAddress _ipv6Address;
         private readonly Func<string, uint, string, uint, Channel> _openForwardedChannel;
         private readonly TcpListener _listener;
+        private TcpListener _ipv6Listener;
         private readonly CancellationTokenSource _cts = new();
         private readonly List<(Channel channel, Socket socket)> _bridges = [];
         private readonly object _bridgeLocker = new();
@@ -42,6 +44,12 @@ namespace FxSsh.Services
         /// <summary>Bound port the listener actually used (RFC 4254: when the requested port is 0, the OS-assigned port).</summary>
         public uint BoundPort { get; private set; }
 
+        /// <summary>
+        /// How long a TCP client may stop reading before the bridge gives up
+        /// on delivering the rest of the data of a channel the peer closed.
+        /// </summary>
+        internal TimeSpan CloseDrainTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
         /// <summary>Raised (best-effort) when a forwarded channel is torn down because the peer closed it or the listener stopped.</summary>
         public event EventHandler<Channel> ForwardedChannelClosed;
 
@@ -49,7 +57,8 @@ namespace FxSsh.Services
         /// Initializes a new instance of the <see cref="PortForwardingService"/> class
         /// for one reverse-forwarded (address, port) endpoint.
         /// </summary>
-        /// <param name="address">Bind address as requested by the peer. Empty/null selects IPv4Any.</param>
+        /// <param name="address">Bind address as requested by the peer. Empty/null selects every address and "localhost" every
+        /// loopback address, on IPv4 and, where available, IPv6.</param>
         /// <param name="port">Bind port. 0 lets the OS choose; the chosen port is exposed via BoundPort.</param>
         /// <param name="openForwardedChannel">Factory that opens an outbound forwarded-tcpip channel
         /// and returns the Channel handle. Receives (boundAddress, boundPort, originatorIP, originatorPort).</param>
@@ -62,7 +71,15 @@ namespace FxSsh.Services
             _openForwardedChannel = openForwardedChannel
                 ?? throw new ArgumentNullException(nameof(openForwardedChannel));
 
-            var ip = string.IsNullOrEmpty(address) ? IPAddress.Any : IPAddress.Parse(address);
+            // The two symbolic addresses cover both protocol families; an
+            // explicit one, including 0.0.0.0, covers only its own.
+            (var ip, _ipv6Address) = address switch
+            {
+                null or "" => (IPAddress.Any, IPAddress.IPv6Any),
+                _ when address.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                    => (IPAddress.Loopback, IPAddress.IPv6Loopback),
+                _ => (IPAddress.Parse(address), null),
+            };
             _endpoint = new IPEndPoint(ip, (int)port);
             BoundAddress = ip.ToString();
             // BoundPort is set after Start() resolves the OS-assigned port.
@@ -77,13 +94,55 @@ namespace FxSsh.Services
         /// </summary>
         public void Start()
         {
+            Bind();
+            BeginAccept();
+        }
+
+        /// <summary>
+        /// Binds the listener without accepting yet, so that the forward reply
+        /// can be sent before any channel is opened. Connections made in the
+        /// meantime wait in the listener's backlog.
+        /// </summary>
+        internal void Bind()
+        {
             _listener.Start();
             BoundPort = (uint)((IPEndPoint)_listener.LocalEndpoint).Port;
             Log.Info($"Forwarding listener bound at {BoundAddress}:{BoundPort}.");
-            _ = AcceptLoopAsync();
+
+            if (_ipv6Address != null && Socket.OSSupportsIPv6)
+                BindIPv6();
         }
 
-        private async Task AcceptLoopAsync()
+        /// <summary>
+        /// Listens on the same port over IPv6. A host without a usable IPv6
+        /// address, or with the port taken there, still forwards over IPv4.
+        /// </summary>
+        private void BindIPv6()
+        {
+            var listener = new TcpListener(_ipv6Address, (int)BoundPort);
+            try
+            {
+                listener.Server.DualMode = false;
+                listener.Start();
+                _ipv6Listener = listener;
+                Log.Info($"Forwarding listener bound at [{_ipv6Address}]:{BoundPort}.");
+            }
+            catch (SocketException ex)
+            {
+                listener.Dispose();
+                Log.Warn($"Forwarding listener could not bind [{_ipv6Address}]:{BoundPort}: {ex.Message}");
+            }
+        }
+
+        /// <summary>Starts accepting connections on a bound listener.</summary>
+        internal void BeginAccept()
+        {
+            _ = AcceptLoopAsync(_listener);
+            if (_ipv6Listener != null)
+                _ = AcceptLoopAsync(_ipv6Listener);
+        }
+
+        private async Task AcceptLoopAsync(TcpListener listener)
         {
             try
             {
@@ -92,7 +151,7 @@ namespace FxSsh.Services
                     Socket client;
                     try
                     {
-                        client = await _listener.AcceptSocketAsync(_cts.Token);
+                        client = await listener.AcceptSocketAsync(_cts.Token);
                     }
                     catch (OperationCanceledException) { break; }
                     catch (ObjectDisposedException) { break; }
@@ -118,9 +177,9 @@ namespace FxSsh.Services
                     var remote = (IPEndPoint)client.RemoteEndPoint;
 
                     // Open an outbound forwarded-tcpip channel to the peer. The
-                    // factory is responsible for sending SSH_MSG_CHANNEL_OPEN and
-                    // returning the Channel handle. If the peer rejects, drop the
-                    // TCP connection silently.
+                    // factory registers the Channel; BridgeAsync has it send
+                    // SSH_MSG_CHANNEL_OPEN. If the peer rejects, drop the TCP
+                    // connection silently.
                     Channel channel;
                     try
                     {
@@ -205,22 +264,13 @@ namespace FxSsh.Services
             // A force-closed channel (e.g. the peer rejected the forwarded
             // open) will never see a CHANNEL_CLOSE exchange - release the
             // bridged socket so the pump ends instead of lingering forever.
-            // Subscribe before anything else can observe the channel: the
-            // peer's CHANNEL_OPEN_FAILURE is processed on the message loop
-            // and may land before this task even gets scheduled, and
-            // ForceClose fires the event synchronously - subscribing later
-            // would miss it.
             channel.ForceClosed += (_, _) => CloseBridge();
 
             if (channel.IsForceClosed)
             {
-                // The open was rejected before the subscription above
-                // existed, so the handler never ran. Release the socket and
-                // skip the bridge entirely; nothing may be written on the
-                // channel because the peer already removed it, and newer
-                // OpenSSH clients answer packets for a nonexistent channel
-                // with a protocol-error disconnect.
-                Log.Debug($"Forwarded channel {channel.ServerChannelId} rejected before bridging; dropping the accepted socket.");
+                // The session was torn down before the subscription above
+                // existed, so the handler never ran.
+                Log.Debug($"Forwarded channel {channel.ServerChannelId} closed before bridging; dropping the accepted socket.");
                 CloseBridge();
                 return;
             }
@@ -228,12 +278,8 @@ namespace FxSsh.Services
             Log.Debug($"Bridge established: channel {channel.ServerChannelId} <-> {socket.RemoteEndPoint}.");
             lock (_bridgeLocker)
             {
-                if (Volatile.Read(ref _disposed) != 0)
-                {
-                    try { socket.Close(); } catch { }
-                    return;
-                }
-                _bridges.Add((channel, socket));
+                if (Volatile.Read(ref _disposed) == 0)
+                    _bridges.Add((channel, socket));
             }
 
             // Queue writes asynchronously and in order. The bounded channel
@@ -300,30 +346,89 @@ namespace FxSsh.Services
                     pendingSend = EnqueueAfterAsync(pendingSend, owned, length);
             };
 
-            channel.CloseReceived += (_, _) =>
+            var sentBytes = 0L;
+
+            async Task PumpToSocketAsync()
             {
-                // Stop accepting new channel data only after every byte that
-                // was already accepted from SSH has been enqueued; the send
-                // pump then drains the queue before the socket is shut down,
-                // so the tail of the forwarded stream is never truncated.
+                if (await SendLoopAsync(sendQueue, socket,
+                    sent => Interlocked.Add(ref sentBytes, sent)).ConfigureAwait(false))
+                {
+                    // Pass the end of the peer's data on as a FIN. The client
+                    // may still be sending, so the other direction stays open.
+                    try { socket.Shutdown(SocketShutdown.Send); } catch { }
+                }
+                else
+                {
+                    // The socket is unusable; closing it ends the other pump.
+                    CloseBridge();
+                }
+            }
+
+            var sendTask = PumpToSocketAsync();
+
+            // Stop accepting new channel data only after every byte that was
+            // already accepted from SSH has been enqueued; the send pump then
+            // drains the queue, so the tail of the forwarded stream is never
+            // truncated.
+            Task EndOfPeerDataAsync()
+            {
                 Task pending;
                 lock (sendLocker)
                     pending = pendingSend;
 
-                _ = CompleteAfterAsync(pending);
-            };
+                return CompleteAfterAsync(pending);
+            }
 
-            var sendTask = SendLoopAsync(sendQueue, socket);
+            async Task CloseAfterDrainAsync()
+            {
+                _ = EndOfPeerDataAsync();
+
+                // A slow client still gets everything, but one that has
+                // stopped reading must not hold back our own CLOSE.
+                long previous;
+                do
+                {
+                    previous = Interlocked.Read(ref sentBytes);
+                    await sendTask.WaitAsync(CloseDrainTimeout)
+                        .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                }
+                while (!sendTask.IsCompleted && Interlocked.Read(ref sentBytes) != previous);
+
+                CloseBridge();
+            }
+
+            // EOF ends one direction only; CLOSE ends both.
+            channel.EofReceived += (_, _) => _ = EndOfPeerDataAsync();
+            channel.CloseReceived += (_, _) => _ = CloseAfterDrainAsync();
+
+            // Only now: the peer's answer, data, EOF and CLOSE can follow the
+            // open at once, and none of them may be missed.
+            try
+            {
+                channel.SendOpen();
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"Forwarded channel {channel.ServerChannelId} could not be opened: {ex.Message}");
+                channel.ForceClose();
+            }
+
+            // The listener was disposed too early to find this bridge.
+            if (Volatile.Read(ref _disposed) != 0)
+                CloseBridge();
 
             // Socket -> channel pump. The receive buffer is rented from the
             // SSH packet pool and returned once the pump ends, so a server
             // with thousands of forwarded bridges does not hold thousands of
             // dedicated 32 KiB heap arrays.
             const int ReadBufferSize = 1024 * 32;
+            var clientFinished = false;
             var buf = SshBuffers.Packets.Rent(ReadBufferSize);
             try
             {
-                while (socket.Connected && !_cts.IsCancellationRequested)
+                // Socket.Connected is false once the send side is shut down, so
+                // the end of the stream is left for ReceiveAsync to report.
+                while (!_cts.IsCancellationRequested)
                 {
                     int n;
                     try
@@ -334,7 +439,11 @@ namespace FxSsh.Services
                     catch (SocketException) { break; }
                     catch (ObjectDisposedException) { break; }
 
-                    if (n <= 0) break;
+                    if (n <= 0)
+                    {
+                        clientFinished = true;
+                        break;
+                    }
                     if (Log.IsEnabled(LogLevel.Trace))
                         Log.Trace($"Forwarding {n} bytes socket -> channel {channel.ServerChannelId}.");
                     await channel.SendDataAsync(buf.AsMemory(0, n));
@@ -346,35 +455,23 @@ namespace FxSsh.Services
             finally
             {
                 SshBuffers.Packets.Return(buf);
-                // No more channel->socket data: wait for every accepted chunk
-                // to be enqueued, then let the send pump drain the queue
-                // (bounded wait; closing the socket below unblocks a stuck
-                // SendAsync) before closing the TCP side and telling the peer
-                // this direction is finished.
-                Task pending;
-                lock (sendLocker)
-                    pending = pendingSend;
 
-                try { await CompleteAfterAsync(pending).WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false); } catch { }
-                try { await sendTask.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false); } catch { }
-
-                if (Volatile.Read(ref bridgeClosed) == 0)
+                if (clientFinished)
                 {
-                    try
-                    {
-                        await channel.SendEofAsync().WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // The peer window or send gate stayed blocked; closing
-                        // the socket below still ends the bridge.
-                    }
+                    // The client has only finished sending. Tell the peer, then
+                    // keep relaying the peer's data until it finishes as well;
+                    // a force-closed channel or a dead socket ends the wait.
+                    try { await channel.SendEofAsync().ConfigureAwait(false); } catch { }
+                    await sendTask.ConfigureAwait(false);
                 }
-                try { socket.Shutdown(SocketShutdown.Both); } catch { }
-                try { socket.Close(); } catch { }
+
+                CloseBridge();
+                await sendTask.ConfigureAwait(false);
 
                 lock (_bridgeLocker)
                     _bridges.Remove((channel, socket));
+
+                await CloseChannelAsync(channel).ConfigureAwait(false);
 
                 Log.Debug($"Bridge closed: channel {channel.ServerChannelId}.");
                 ForwardedChannelClosed?.Invoke(this, channel);
@@ -385,7 +482,7 @@ namespace FxSsh.Services
         {
             try
             {
-                await channel.SendCloseAsync(1).WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+                await channel.SendCloseAsync().WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
             }
             catch { }
         }
@@ -399,7 +496,9 @@ namespace FxSsh.Services
         /// still-queued rental so nothing leaks out of the pool. Completed
         /// writers are signalled so a producer cannot wait forever.
         /// </summary>
-        private async Task SendLoopAsync(System.Threading.Channels.Channel<ChannelDataLease> sendQueue, Socket socket)
+        /// <returns>True when the queue was completed and every byte was sent.</returns>
+        private async Task<bool> SendLoopAsync(System.Threading.Channels.Channel<ChannelDataLease> sendQueue,
+            Socket socket, Action<int> onSent)
         {
             try
             {
@@ -410,9 +509,6 @@ namespace FxSsh.Services
                         try
                         {
                             var memory = lease.Memory;
-                            if (memory.Length == 0 || !socket.Connected)
-                                continue;
-
                             // SendAsync may accept fewer bytes than requested;
                             // a partial write must not silently truncate the
                             // forwarded stream.
@@ -423,6 +519,7 @@ namespace FxSsh.Services
                                 if (sent <= 0)
                                     throw new SocketException((int)SocketError.ConnectionReset);
                                 offset += sent;
+                                onSent(sent);
                             }
                         }
                         catch
@@ -432,15 +529,17 @@ namespace FxSsh.Services
                             // remaining queue. Without this inner catch a
                             // failure would kill the whole pump and strand the
                             // queued rentals.
-                            break;
+                            return false;
                         }
                     }
                 }
+
+                return true;
             }
-            catch (OperationCanceledException) { }
             catch (Exception)
             {
                 // ReadAllAsync failed (socket closed/canceled); drain below.
+                return false;
             }
             finally
             {
@@ -457,9 +556,8 @@ namespace FxSsh.Services
         }
 
         /// <summary>
-        /// Stops the listener and closes every bridged TCP socket. The SSH
-        /// side of each forwarded channel is left to be torn down by the peer
-        /// or by session teardown.
+        /// Stops the listener and closes every bridged TCP socket. Each bridge
+        /// then closes its channel as it unwinds.
         /// </summary>
         public void Dispose()
         {
@@ -472,13 +570,14 @@ namespace FxSsh.Services
             Log.Debug($"Forwarding listener {BoundAddress}:{BoundPort} stopping.");
             _cts.Cancel();
             try { _listener.Stop(); } catch { }
+            try { _ipv6Listener?.Stop(); } catch { }
 
             lock (_bridgeLocker)
             {
                 foreach (var (channel, socket) in _bridges.ToArray())
                 {
                     try { socket.Close(); } catch { }
-                    // channel is torn down by the peer or CloseService; do not ForceClose here.
+                    // The bridge sends CLOSE as it unwinds; do not ForceClose here.
                 }
                 _bridges.Clear();
             }

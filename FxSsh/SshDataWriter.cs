@@ -295,20 +295,23 @@ namespace FxSsh
         /// <summary>
         /// Writes an SSH <c>mpint</c> (RFC 4251 section 5): a <c>uint32</c>
         /// byte count followed by <paramref name="data"/> interpreted as a
-        /// big-endian two's-complement integer. A single zero byte is
-        /// written as a zero-length value, and when the high bit of the
-        /// first byte is set (which would otherwise read as a negative
-        /// number) a 0x00 byte is inserted before the data to keep the
-        /// value positive.
+        /// big-endian unsigned integer. Leading zero bytes are dropped, zero
+        /// is written as a zero-length value, and when the high bit of the
+        /// first remaining byte is set (which would otherwise read as a
+        /// negative number) a 0x00 byte is inserted to keep the value
+        /// positive.
         /// </summary>
         /// <param name="data">The big-endian bytes of the integer value.</param>
         /// <returns>This writer, to allow call chaining.</returns>
         public SshDataWriter WriteMpint(ReadOnlyMemory<byte> data)
         {
-            // RFC 4251 section 5: the integer zero is encoded as a
-            // zero-length string, so both an empty array and a single 0x00
-            // byte map to the same wire form.
-            if (data.Length == 0 || (data.Length == 1 && data.Span[0] == 0))
+            // Fixed-width values such as ECDSA r and s can have unnecessary
+            // leading zero bytes, and PuTTY-based clients reject the padded
+            // form.
+            var start = data.Span.IndexOfAnyExcept((byte)0);
+            data = start < 0 ? ReadOnlyMemory<byte>.Empty : data[start..];
+
+            if (data.Length == 0)
             {
                 Write((uint)0);
             }

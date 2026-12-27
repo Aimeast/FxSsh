@@ -147,7 +147,8 @@ namespace FxSsh.Services
                 ClientChannelId = clientChannelId;
                 ClientInitialWindowSize = peerInitialWindowSize;
                 ClientMaxPacketSize = peerMaximumPacketSize;
-                ClientWindowSize = peerInitialWindowSize;
+                // Add to it: an adjust may already have been handled.
+                ClientWindowSize = (uint)Math.Min(uint.MaxValue, (ulong)ClientWindowSize + peerInitialWindowSize);
                 PendingConfirmation = false;
 
                 // Flush bytes produced while pending. Window credit is
@@ -175,6 +176,7 @@ namespace FxSsh.Services
             }
 
             signal?.TrySetResult(true);
+            CheckBothClosed();
         }
 
         /// <summary>Gets the channel identifier the client assigned to this channel (the peer's sender channel).</summary>
@@ -303,7 +305,7 @@ namespace FxSsh.Services
             {
                 lock (_windowLocker)
                 {
-                    if (_forceClosed)
+                    if (_forceClosed || ServerClosed || _pendingClose != null)
                         throw new ObjectDisposedException(nameof(Channel));
 
                     if (PendingConfirmation)
@@ -487,6 +489,13 @@ namespace FxSsh.Services
             ReleaseBufferedBytes(releasedBytes);
         }
 
+        private void DropPendingSendsLocked()
+        {
+            foreach (var pending in _pendingSends)
+                ReleaseBufferedBytes(pending.Length);
+            _pendingSends.Clear();
+        }
+
         /// <summary>
         /// Fire a close/EOF that was deferred behind queued data. The caller
         /// holds <see cref="_windowLocker"/> and <see cref="_pendingSends"/>
@@ -495,8 +504,14 @@ namespace FxSsh.Services
         /// </summary>
         private void SendPendingCloseOrEofLocked()
         {
+            // Clear the request first: every later window adjust comes back here
+            // and must not send the message again.
+            var sendEof = _pendingEof;
+            _pendingEof = false;
+
             if (_pendingClose is { } pendingClose)
             {
+                _pendingClose = null;
                 ServerClosed = true;
                 if (pendingClose.SignalName != null)
                 {
@@ -508,7 +523,7 @@ namespace FxSsh.Services
                     SendCloseCore(pendingClose.ExitCode);
                 }
             }
-            else if (_pendingEof)
+            else if (sendEof)
             {
                 SendEofCore();
             }
@@ -517,7 +532,7 @@ namespace FxSsh.Services
         /// <summary>
         /// Await the peer's receive window to reopen. Returns when
         /// ClientWindowSize &gt; 0 or throws ObjectDisposedException after the
-        /// channel was force-closed (matching the synchronous SendData
+        /// peer closed the channel or it was force-closed (matching the synchronous SendData
         /// teardown semantics).
         /// </summary>
         private async ValueTask WaitForWindowAsync()
@@ -529,7 +544,7 @@ namespace FxSsh.Services
                 {
                     if (ClientWindowSize > 0)
                         return;
-                    if (_forceClosed)
+                    if (_forceClosed || ClientClosed)
                         throw new ObjectDisposedException(nameof(Channel));
                     _windowWaiters++;
                     signal = _windowTcs;
@@ -576,7 +591,7 @@ namespace FxSsh.Services
             {
                 lock (_windowLocker)
                 {
-                    if (_forceClosed || ServerMarkedEof)
+                    if (_forceClosed || ServerClosed || ServerMarkedEof || _pendingClose != null)
                         return;
 
                     if (PendingConfirmation || _pendingSends.Count > 0)
@@ -618,8 +633,6 @@ namespace FxSsh.Services
             if (exitCode.HasValue)
                 _connectionService._session.SendMessage(new ExitStatusMessage { RecipientChannel = ClientChannelId, ExitStatus = exitCode.Value });
             _connectionService._session.SendMessage(new ChannelCloseMessage { RecipientChannel = ClientChannelId });
-
-            CheckBothClosed();
         }
 
         /// <summary>
@@ -657,6 +670,7 @@ namespace FxSsh.Services
                 }
 
                 SendCloseCore(exitCode);
+                CheckBothClosed();
             }
             finally
             {
@@ -711,6 +725,7 @@ namespace FxSsh.Services
                 }
 
                 SendSignalCloseCore(signalName, coreDumped, errorMessage, language);
+                CheckBothClosed();
             }
             finally
             {
@@ -729,8 +744,15 @@ namespace FxSsh.Services
                 Language = language ?? "en",
             });
             _connectionService._session.SendMessage(new ChannelCloseMessage { RecipientChannel = ClientChannelId });
+        }
 
-            CheckBothClosed();
+        /// <summary>
+        /// Sends the CHANNEL_OPEN of a server-initiated channel. The consumer
+        /// calls this once it has subscribed to the channel's events, because
+        /// the peer's answer and first data can arrive immediately.
+        /// </summary>
+        internal virtual void SendOpen()
+        {
         }
 
         internal void OnData(ReadOnlyMemory<byte> data)
@@ -742,19 +764,31 @@ namespace FxSsh.Services
             if (Log.IsEnabled(LogLevel.Trace))
                 Log.Trace($"Channel {ServerChannelId} received {data.Length} bytes.");
 
-            // RFC 4254 section 5.2: the peer must not exceed the maximum
-            // packet size or the receive window it was granted. Both are
-            // enforced before the payload reaches any service.
-            if (data.Length > ServerMaxPacketSize)
-            {
-                throw new SshConnectionException(
-                    string.Format("Channel data packet of {0} bytes exceeds the maximum of {1}.", data.Length, ServerMaxPacketSize),
-                    DisconnectReason.ProtocolError);
-            }
-            ServerAttemptAdjustWindow((uint)data.Length);
+            ConsumeWindow(data.Length);
 
             LeaseReceived?.Invoke(this, lease);
             DataReceived?.Invoke(this, data);
+        }
+
+        /// <summary>Accounts for received data that no service consumes.</summary>
+        internal void DiscardData(int length)
+        {
+            Log.Debug($"Channel {ServerChannelId} discarded {length} bytes of extended data.");
+            ConsumeWindow(length);
+        }
+
+        private void ConsumeWindow(int length)
+        {
+            // RFC 4254 section 5.2: the peer must not exceed the maximum
+            // packet size or the receive window it was granted. Both are
+            // enforced before the payload reaches any service.
+            if (length > ServerMaxPacketSize)
+            {
+                throw new SshConnectionException(
+                    string.Format("Channel data packet of {0} bytes exceeds the maximum of {1}.", length, ServerMaxPacketSize),
+                    DisconnectReason.ProtocolError);
+            }
+            ServerAttemptAdjustWindow((uint)length);
         }
 
         internal void OnEof()
@@ -768,9 +802,32 @@ namespace FxSsh.Services
         internal void OnClose()
         {
             Log.Debug($"Channel {ServerChannelId} close received.");
-            ClientClosed = true;
+
+            TaskCompletionSource<bool> signal = null;
+            lock (_windowLocker)
+            {
+                ClientClosed = true;
+
+                // The peer grants no more window, so queued bytes can never be
+                // sent. Drop them, and wake the parked senders, so that our own
+                // CLOSE is not stuck behind them.
+                DropPendingSendsLocked();
+                if (_windowWaiters > 0)
+                {
+                    signal = _windowTcs;
+                    _windowTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+            }
+
+            signal?.TrySetResult(true);
 
             CloseReceived?.Invoke(this, EventArgs.Empty);
+
+            lock (_windowLocker)
+            {
+                if (!PendingConfirmation && !_forceClosed && !ServerClosed)
+                    SendPendingCloseOrEofLocked();
+            }
 
             CheckBothClosed();
         }
@@ -788,6 +845,12 @@ namespace FxSsh.Services
                 // Saturate instead of wrapping: a malicious/huge adjust must
                 // not reset the credit to a tiny value via uint overflow.
                 ClientWindowSize = (uint)Math.Min(uint.MaxValue, (ulong)ClientWindowSize + bytesToAdd);
+
+                // Adjusts are handled ahead of queued messages, so this one can
+                // overtake the confirmation. Nothing can be sent until then:
+                // the peer's channel id and packet size are still unknown.
+                if (PendingConfirmation)
+                    return;
 
                 // Queued bytes from before confirmation have priority over
                 // any sender that is waiting for this credit.
@@ -813,6 +876,7 @@ namespace FxSsh.Services
             }
 
             signal?.TrySetResult(true);
+            CheckBothClosed();
         }
 
         private void ServerAttemptAdjustWindow(uint messageLength)
@@ -859,6 +923,11 @@ namespace FxSsh.Services
             }
         }
 
+        /// <summary>
+        /// Finishes the channel once both sides have closed it. Must not be
+        /// called while holding <see cref="_windowLocker"/>: this runs host
+        /// handlers and takes the connection service's lock.
+        /// </summary>
         private void CheckBothClosed()
         {
             if (ClientClosed && ServerClosed)
@@ -883,9 +952,7 @@ namespace FxSsh.Services
                 // Nothing queued before confirmation can be delivered anymore;
                 // release the payload copies and their backlog reservations
                 // promptly.
-                foreach (var pending in _pendingSends)
-                    ReleaseBufferedBytes(pending.Length);
-                _pendingSends.Clear();
+                DropPendingSendsLocked();
 
                 // Wake every sender parked in WaitForWindowAsync; it re-checks
                 // _forceClosed and throws ObjectDisposedException, matching the

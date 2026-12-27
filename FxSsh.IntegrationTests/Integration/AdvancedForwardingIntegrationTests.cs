@@ -1,7 +1,9 @@
 ﻿using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -51,14 +53,17 @@ namespace FxSsh.IntegrationTests.Integration
             Exception? lastError = null;
             while (DateTime.UtcNow < deadline)
             {
+                var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 try
                 {
-                    var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                     await socket.ConnectAsync(IPAddress.Loopback, port).WaitAsync(TimeSpan.FromSeconds(2));
                     return socket;
                 }
                 catch (Exception ex)
                 {
+                    // An attempt that timed out could still connect later, and
+                    // take the place of the one the test uses.
+                    socket.Dispose();
                     lastError = ex;
                     await Task.Delay(200);
                 }
@@ -425,6 +430,216 @@ namespace FxSsh.IntegrationTests.Integration
             {
                 try { ssh.Kill(entireProcessTree: true); } catch { }
                 try { await sshError.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+            }
+        }
+
+        /// <summary>RFC 4254 section 5.3: after an EOF, data may still flow in the other direction.</summary>
+        [IntegrationTestMethod]
+        public async Task Remote_forward_propagates_a_half_closed_stream()
+        {
+            IntegrationGuard.RequireSshClient();
+            await using var server = await TestSshServer.StartAsync();
+            await using var echo = EchoServer.Start();
+            var key = OpenSshClient.GenerateKeyPair(_tempDir);
+            server.AcceptedFingerprints.Add("*");
+
+            var remotePort = GetFreePort();
+            var ssh = OpenSshClient.StartSsh(
+                $"{OpenSshClient.CommonOptions(server.Port, key)} -o BatchMode=yes -N " +
+                $"-R 127.0.0.1:{remotePort}:127.0.0.1:{echo.Port} {OpenSshClient.Target(TestSshServer.Username)}");
+
+            var sshError = ssh.StandardError.ReadToEndAsync();
+
+            try
+            {
+                using var socket = await ConnectWithRetryAsync(remotePort, TimeSpan.FromSeconds(20));
+                var payload = RepeatingPattern(256 * 1024);
+                var sent = 0;
+                while (sent < payload.Length)
+                    sent += await socket.SendAsync(payload.AsMemory(sent), SocketFlags.None);
+
+                socket.Shutdown(SocketShutdown.Send);
+
+                // The echo ends only after the target has seen our EOF.
+                using var received = new MemoryStream();
+                var buffer = new byte[32 * 1024];
+                int read;
+                while ((read = await socket.ReceiveAsync(buffer, SocketFlags.None).WaitAsync(TimeSpan.FromSeconds(30))) > 0)
+                    received.Write(buffer, 0, read);
+
+                AssertPayload(received.ToArray(), payload);
+            }
+            finally
+            {
+                try { ssh.Kill(entireProcessTree: true); } catch { }
+                try { await sshError.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+            }
+        }
+
+        /// <summary>RFC 4254 section 7.1: "localhost" asks to listen on the loopback addresses.</summary>
+        [IntegrationTestMethod]
+        public async Task Remote_forward_without_a_bind_address_carries_data()
+        {
+            IntegrationGuard.RequireSshClient();
+            await using var server = await TestSshServer.StartAsync();
+            await using var echo = EchoServer.Start();
+            var key = OpenSshClient.GenerateKeyPair(_tempDir);
+            server.AcceptedFingerprints.Add("*");
+
+            // Without a bind address the client requests "localhost".
+            var remotePort = GetFreePort();
+            var ssh = OpenSshClient.StartSsh(
+                $"{OpenSshClient.CommonOptions(server.Port, key)} -o BatchMode=yes -N " +
+                $"-R {remotePort}:127.0.0.1:{echo.Port} {OpenSshClient.Target(TestSshServer.Username)}");
+
+            var sshError = ssh.StandardError.ReadToEndAsync();
+
+            try
+            {
+                using var socket = await ConnectWithRetryAsync(remotePort, TimeSpan.FromSeconds(20));
+                var payload = RepeatingPattern(64 * 1024);
+                AssertPayload(await RoundTripAsync(socket, payload, TimeSpan.FromSeconds(30)), payload);
+            }
+            finally
+            {
+                try { ssh.Kill(entireProcessTree: true); } catch { }
+                try { await sshError.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+            }
+        }
+
+        /// <summary>RFC 4254 section 5.3: after an EOF, data may still flow in the other direction.</summary>
+        [IntegrationTestMethod]
+        public async Task Local_forward_delivers_data_sent_after_the_target_finished()
+        {
+            IntegrationGuard.RequireSshClient();
+            await using var server = await TestSshServer.StartAsync();
+            var key = OpenSshClient.GenerateKeyPair(_tempDir);
+            server.AcceptedFingerprints.Add("*");
+
+            using var target = new TcpListener(IPAddress.Loopback, 0);
+            target.Start();
+
+            var localPort = GetFreePort();
+            var ssh = OpenSshClient.StartSsh(
+                $"{OpenSshClient.CommonOptions(server.Port, key)} -o BatchMode=yes -N " +
+                $"-L {localPort}:127.0.0.1:{((IPEndPoint)target.LocalEndpoint).Port} {OpenSshClient.Target(TestSshServer.Username)}");
+
+            var sshError = ssh.StandardError.ReadToEndAsync();
+
+            try
+            {
+                using var socket = await ConnectWithRetryAsync(localPort, TimeSpan.FromSeconds(20));
+                using var accepted = await target.AcceptSocketAsync().WaitAsync(TimeSpan.FromSeconds(20));
+                accepted.Shutdown(SocketShutdown.Send);
+
+                // Our end of stream shows that the target's EOF came through.
+                var buffer = new byte[1024];
+                Assert.AreEqual(0, await socket.ReceiveAsync(buffer, SocketFlags.None).WaitAsync(TimeSpan.FromSeconds(20)));
+
+                var payload = RepeatingPattern(1000);
+                await socket.SendAsync(payload, SocketFlags.None);
+                AssertPayload(await ReadExactAsync(accepted, payload.Length, TimeSpan.FromSeconds(20)), payload);
+            }
+            finally
+            {
+                try { ssh.Kill(entireProcessTree: true); } catch { }
+                try { await sshError.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+            }
+        }
+
+        /// <summary>RFC 4254 section 7.1: "" asks to listen on all addresses of every supported protocol family.</summary>
+        [IntegrationTestMethod]
+        public async Task Remote_forward_to_all_addresses_carries_data_on_each_family()
+        {
+            IntegrationGuard.RequireSshClient();
+            if (OperatingSystem.IsWindows())
+                Assert.Inconclusive("listening on every interface can raise a Windows Firewall prompt");
+
+            await using var server = await TestSshServer.StartAsync();
+            await using var echo = EchoServer.Start();
+            var key = OpenSshClient.GenerateKeyPair(_tempDir);
+            server.AcceptedFingerprints.Add("*");
+
+            // The client turns the "*" bind address into the empty string.
+            var remotePort = GetFreePort();
+            var ssh = OpenSshClient.StartSsh(
+                $"{OpenSshClient.CommonOptions(server.Port, key)} -o BatchMode=yes -N " +
+                $"-R *:{remotePort}:127.0.0.1:{echo.Port} {OpenSshClient.Target(TestSshServer.Username)}");
+
+            var sshError = ssh.StandardError.ReadToEndAsync();
+
+            try
+            {
+                using (await ConnectWithRetryAsync(remotePort, TimeSpan.FromSeconds(20)))
+                {
+                }
+
+                foreach (var address in LocalAddresses())
+                {
+                    using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                    try
+                    {
+                        await socket.ConnectAsync(address, remotePort).WaitAsync(TimeSpan.FromSeconds(5));
+                    }
+                    catch (Exception ex)
+                    {
+                        Assert.Fail($"could not connect to {address}: {ex.Message}");
+                    }
+
+                    var payload = RepeatingPattern(64 * 1024);
+                    AssertPayload(await RoundTripAsync(socket, payload, TimeSpan.FromSeconds(30)), payload);
+                }
+            }
+            finally
+            {
+                try { ssh.Kill(entireProcessTree: true); } catch { }
+                try { await sshError.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+            }
+        }
+
+        /// <summary>The loopback address of each protocol family, and one other address where the host has one.</summary>
+        private static IPAddress[] LocalAddresses()
+        {
+            var others = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(nic => nic.OperationalStatus == OperationalStatus.Up)
+                .SelectMany(nic => nic.GetIPProperties().UnicastAddresses)
+                .Select(unicast => unicast.Address)
+                .Where(address => !IPAddress.IsLoopback(address) && !address.IsIPv6LinkLocal)
+                .ToArray();
+            var ipv4 = others.Where(address => address.AddressFamily == AddressFamily.InterNetwork).Take(1);
+            var ipv6 = others.Where(address => address.AddressFamily == AddressFamily.InterNetworkV6).Take(1);
+
+            return Socket.OSSupportsIPv6
+                ? [IPAddress.Loopback, .. ipv4, IPAddress.IPv6Loopback, .. ipv6]
+                : [IPAddress.Loopback, .. ipv4];
+        }
+
+        [IntegrationTestMethod]
+        public async Task Local_forward_refused_by_the_host_ends_the_client()
+        {
+            IntegrationGuard.RequireSshClient();
+            await using var server = await TestSshServer.StartAsync();
+            server.RefuseTcpForwards = true;
+            var key = OpenSshClient.GenerateKeyPair(_tempDir);
+            server.AcceptedFingerprints.Add("*");
+
+            // -W ties the client's lifetime to its one forwarded channel.
+            var ssh = OpenSshClient.StartSsh(
+                $"{OpenSshClient.CommonOptions(server.Port, key)} -o BatchMode=yes " +
+                $"-W 127.0.0.1:{GetFreePort()} {OpenSshClient.Target(TestSshServer.Username)}");
+
+            var sshOutput = ssh.StandardOutput.ReadToEndAsync();
+            var sshError = ssh.StandardError.ReadToEndAsync();
+
+            try
+            {
+                await ssh.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+                Assert.IsTrue(server.TcpForwardRefused, "the client never asked for the forward");
+            }
+            finally
+            {
+                try { ssh.Kill(entireProcessTree: true); } catch { }
+                try { await Task.WhenAll(sshOutput, sshError).WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
             }
         }
 

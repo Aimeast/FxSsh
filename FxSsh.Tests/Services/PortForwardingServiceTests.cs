@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using FxSsh;
 using FxSsh.Logging;
+using FxSsh.Messages.Connection;
 using FxSsh.Services;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -192,6 +193,32 @@ namespace FxSsh.Tests.Services
         }
 
         [TestMethod]
+        public async Task Channel_opened_while_the_listener_is_disposed_is_closed()
+        {
+            // cancel-tcpip-forward can dispose the listener between the
+            // CHANNEL_OPEN and the bridge. The peer has an open channel by
+            // then and must be told that it is gone.
+            PortForwardingService service = null!;
+            var opened = new TaskCompletionSource<Channel>();
+            service = StartOnFreePort((_, _, _, _) =>
+            {
+                var channel = new PendingChannel(_connection, 0);
+                service.Dispose();
+                opened.TrySetResult(channel);
+                return channel;
+            }, out var freePort);
+
+            using var client = await ConnectAsync(freePort);
+            var forwarded = await opened.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            forwarded.OnConfirmed(1, 2097152, 32768);
+
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (!forwarded.ServerClosed && DateTime.UtcNow < deadline)
+                await Task.Delay(20);
+            Assert.IsTrue(forwarded.ServerClosed, "the orphaned channel was never closed");
+        }
+
+        [TestMethod]
         public async Task Tcp_client_bytes_are_forwarded_into_the_channel()
         {
             var factoryCalled = new TaskCompletionSource<bool>();
@@ -239,10 +266,15 @@ namespace FxSsh.Tests.Services
 
             client.Shutdown(SocketShutdown.Both);
             client.Close();
+            await WaitUntilAsync(() => forwarded.ServerMarkedEof, "bridge must send EOF on the channel");
+
+            // A closed client looks like a half-closed one until the peer has
+            // finished too, so the bridge waits for the peer's answer.
+            forwarded.OnEof();
             var closedChannel = await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             Assert.AreSame(forwarded, closedChannel);
-            Assert.IsTrue(forwarded.ServerMarkedEof, "bridge must send EOF on the channel");
+            Assert.IsTrue(forwarded.ServerClosed, "bridge must close the channel");
             service.Dispose();
         }
 
@@ -273,6 +305,237 @@ namespace FxSsh.Tests.Services
             var read = await client.ReceiveAsync(buffer, SocketFlags.None).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.AreEqual(0, read);
             service.Dispose();
+        }
+
+        /// <summary>
+        /// Starts a listener and connects a TCP client to it, returning once
+        /// the forwarded channel is confirmed.
+        /// </summary>
+        private async Task<(PortForwardingService Service, Socket Client, Channel Channel)> OpenBridgeAsync()
+        {
+            var opened = new TaskCompletionSource<Channel>();
+            var service = StartOnFreePort((_, _, _, _) =>
+            {
+                var channel = new PendingChannel(_connection, 0);
+                opened.TrySetResult(channel);
+                return channel;
+            }, out var port);
+
+            var client = await ConnectAsync(port);
+            var forwarded = await opened.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Delay(300); // let the bridge wire up
+            forwarded.OnConfirmed(1, 2097152, 32768);
+            return (service, client, forwarded);
+        }
+
+        private static async Task<byte[]> ReadToEndAsync(Socket socket)
+        {
+            var received = new List<byte>();
+            var buffer = new byte[1024];
+            int read;
+            while ((read = await socket.ReceiveAsync(buffer, SocketFlags.None).WaitAsync(TimeSpan.FromSeconds(5))) > 0)
+                received.AddRange(buffer.AsSpan(0, read));
+            return received.ToArray();
+        }
+
+        private static async Task WaitUntilAsync(Func<bool> condition, string message)
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (!condition() && DateTime.UtcNow < deadline)
+                await Task.Delay(20);
+            Assert.IsTrue(condition(), message);
+        }
+
+        /// <summary>RFC 4254 section 5.3: EOF means no more data will be sent in that direction.</summary>
+        [TestMethod]
+        public async Task Peer_eof_reaches_the_tcp_client_after_the_data()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            using (client)
+            {
+                forwarded.OnData(new byte[] { 1, 2, 3 });
+                forwarded.OnEof();
+
+                CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, await ReadToEndAsync(client));
+
+                // Only that direction has ended: the client can still send.
+                for (var i = 0; i < 3; i++)
+                {
+                    var window = forwarded.ClientWindowSize;
+                    await client.SendAsync(new byte[] { 4 }, SocketFlags.None);
+                    await WaitUntilAsync(() => forwarded.ClientWindowSize < window, "client data was not forwarded after the peer's EOF");
+                }
+            }
+        }
+
+        /// <summary>RFC 4254 section 5.3: after an EOF, data may still flow in the other direction.</summary>
+        [TestMethod]
+        public async Task Peer_data_still_reaches_a_half_closed_tcp_client()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            using (client)
+            {
+                await client.SendAsync(new byte[] { 1 }, SocketFlags.None);
+                client.Shutdown(SocketShutdown.Send);
+                await WaitUntilAsync(() => forwarded.ServerMarkedEof, "the client's FIN was not forwarded as EOF");
+
+                await Task.Delay(300);
+                forwarded.OnData(new byte[] { 7, 8, 9 });
+                forwarded.OnEof();
+
+                CollectionAssert.AreEqual(new byte[] { 7, 8, 9 }, await ReadToEndAsync(client));
+            }
+        }
+
+        /// <summary>RFC 4254 section 5.3: either party ends a finished channel with CLOSE.</summary>
+        [TestMethod]
+        public async Task Channel_is_closed_once_both_directions_have_ended()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            using (client)
+            {
+                client.Shutdown(SocketShutdown.Send);
+                forwarded.OnEof();
+
+                await WaitUntilAsync(() => forwarded.ServerClosed, "the finished channel was never closed");
+            }
+        }
+
+        /// <summary>RFC 4254 section 5.3: a received CLOSE must be answered with a CLOSE.</summary>
+        [TestMethod]
+        public async Task Peer_close_is_answered_and_closes_the_tcp_client()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            using (client)
+            {
+                forwarded.OnData(new byte[] { 1, 2, 3 });
+                forwarded.OnClose();
+
+                CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, await ReadToEndAsync(client));
+                await WaitUntilAsync(() => forwarded.IsForceClosed, "the peer's CLOSE was never answered");
+            }
+        }
+
+        [TestMethod]
+        public async Task Peer_close_unblocks_and_answers_even_when_tcp_client_stops_reading()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            using (client)
+            {
+                service.CloseDrainTimeout = TimeSpan.FromMilliseconds(300);
+                client.ReceiveBufferSize = 4096;
+
+                var chunk = new byte[32 * 1024];
+                for (var i = 0; i < 64; i++)
+                    forwarded.OnData(chunk);
+
+                await Task.Delay(100);
+                forwarded.OnClose();
+
+                await WaitUntilAsync(() => forwarded.IsForceClosed,
+                    "peer CLOSE must be answered even when the TCP client is not reading");
+            }
+        }
+
+        [TestMethod]
+        public async Task Peer_close_waits_for_a_tcp_client_that_reads_slowly()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            using (client)
+            {
+                service.CloseDrainTimeout = TimeSpan.FromMilliseconds(500);
+                client.ReceiveBufferSize = 64 * 1024;
+
+                var chunk = new byte[32 * 1024];
+                for (var i = 0; i < 224; i++)
+                    forwarded.OnData(chunk);
+                forwarded.OnClose();
+
+                // At 4 MiB/s, reading everything takes several times the timeout.
+                var buffer = new byte[32 * 1024];
+                var total = 0;
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    int read;
+                    while ((read = await client.ReceiveAsync(buffer, SocketFlags.None).WaitAsync(TimeSpan.FromSeconds(5))) > 0)
+                    {
+                        total += read;
+                        while (total > elapsed.ElapsedMilliseconds * 4096)
+                            await Task.Delay(10);
+                    }
+                }
+                catch (SocketException)
+                {
+                }
+
+                Assert.AreEqual(224 * chunk.Length, total);
+            }
+        }
+
+        [TestMethod]
+        public async Task Channel_opened_while_the_listener_is_disposed_sends_only_close()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            PortForwardingService service = null!;
+            var opened = new TaskCompletionSource<Channel>();
+            service = StartOnFreePort((_, _, _, _) =>
+            {
+                var channel = new PendingChannel(_connection, 0);
+                service.Dispose();
+                opened.TrySetResult(channel);
+                return channel;
+            }, out var port);
+
+            using var client = await ConnectAsync(port);
+            var forwarded = await opened.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            forwarded.OnConfirmed(1, 2097152, 32768);
+
+            var payload = await peer.ReadPayloadAsync();
+            Assert.AreEqual(ChannelCloseMessage.MessageNumber, payload[0]);
+        }
+
+        [TestMethod]
+        public async Task Reset_tcp_client_closes_the_channel()
+        {
+            var (service, client, forwarded) = await OpenBridgeAsync();
+            using (service)
+            {
+                client.LingerState = new LingerOption(true, 0);
+                client.Dispose();
+
+                await WaitUntilAsync(() => forwarded.ServerClosed, "the channel outlived its TCP connection");
+            }
+        }
+
+        /// <summary>RFC 4254 section 7.1: "localhost" and "" cover every supported protocol family.</summary>
+        [TestMethod]
+        public async Task Localhost_listener_accepts_ipv4_and_ipv6()
+        {
+            if (!Socket.OSSupportsIPv6)
+                Assert.Inconclusive("IPv6 is not available");
+
+            var opened = System.Threading.Channels.Channel.CreateUnbounded<string>();
+            using var service = new PortForwardingService("localhost", 0, (_, _, originator, _) =>
+            {
+                opened.Writer.TryWrite(originator);
+                return null!;
+            });
+            service.Start();
+
+            foreach (var address in new[] { IPAddress.Loopback, IPAddress.IPv6Loopback })
+            {
+                using var client = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                await client.ConnectAsync(address, (int)service.BoundPort).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.AreEqual(address.ToString(),
+                    await opened.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+            }
         }
 
         [TestMethod]

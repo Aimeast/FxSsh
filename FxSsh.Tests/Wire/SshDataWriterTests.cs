@@ -79,6 +79,22 @@ namespace FxSsh.Tests.Wire
         }
 
         [TestMethod]
+        public void Write_mpint_strips_unnecessary_leading_zeros()
+        {
+            // RFC 4251 section 5: unnecessary leading 0x00 bytes MUST NOT be
+            // included; one stays only when it carries the sign.
+            CollectionAssert.AreEqual(
+                new byte[] { 0x00, 0x00, 0x00, 0x02, 0x12, 0x34 },
+                new SshDataWriter().WriteMpint(new byte[] { 0x00, 0x00, 0x12, 0x34 }).ToByteArray());
+            CollectionAssert.AreEqual(
+                new byte[] { 0x00, 0x00, 0x00, 0x02, 0x00, 0x80 },
+                new SshDataWriter().WriteMpint(new byte[] { 0x00, 0x00, 0x80 }).ToByteArray());
+            CollectionAssert.AreEqual(
+                new byte[] { 0x00, 0x00, 0x00, 0x00 },
+                new SshDataWriter().WriteMpint(new byte[] { 0x00, 0x00 }).ToByteArray());
+        }
+
+        [TestMethod]
         public void Write_mpint_high_bit_inserts_sign_padding()
         {
             // 0x80 would read back as a negative number, so a 0x00 is inserted.

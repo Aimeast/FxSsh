@@ -1,10 +1,13 @@
 ﻿using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
 using FxSsh;
+using FxSsh.Logging;
 using FxSsh.Messages;
 using FxSsh.Messages.Connection;
 using FxSsh.Services;
@@ -236,6 +239,46 @@ namespace FxSsh.Tests.Services
             var sftp = await NextAsync(subsystem, "SubsystemRequested");
             Assert.AreEqual("sftp", sftp.Name);
             Assert.IsNotNull(sftp.Channel);
+        }
+
+        [TestMethod]
+        [DataRow("direct-tcpip")]
+        [DataRow("forwarded-tcpip")]
+        public async Task Tcp_channel_open_is_refused_without_a_TcpForwardRequest_handler(string channelType)
+        {
+            // Until the client's version arrives the session sends its banner
+            // and then plaintext packets, so the reply is readable directly.
+            _ = _session.StartAsync();
+
+            var open = new ChannelOpenMessage();
+            open.Load(TestMessages.Payload(ChannelOpenMessage.MessageNumber)
+                .Write(channelType, Encoding.ASCII)
+                .Write(7u)
+                .Write(0x200000u)
+                .Write(32768u)
+                .Write("example.test", Encoding.ASCII)
+                .Write(80u)
+                .Write("127.0.0.1", Encoding.ASCII)
+                .Write(12345u)
+                .ToByteArray());
+            _connection.HandleMessageCore(open);
+
+            using var stream = new NetworkStream(_clientSocket, ownsSocket: false);
+            var one = new byte[1];
+            do
+                await stream.ReadExactlyAsync(one).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            while (one[0] != (byte)'\n');
+
+            // packet length (4), padding length (1), message number (1),
+            // recipient channel (4), reason code (4).
+            var packet = new byte[14];
+            await stream.ReadExactlyAsync(packet).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(ChannelOpenFailureMessage.MessageNumber, packet[5]);
+            var reader = new SshDataReader(packet.AsMemory(6));
+            Assert.AreEqual(7u, reader.ReadUInt32());
+            Assert.AreEqual((uint)ChannelOpenFailureReason.AdministrativelyProhibited, reader.ReadUInt32());
+
+            _session.Disconnect();
         }
 
         [TestMethod]
@@ -668,6 +711,253 @@ namespace FxSsh.Tests.Services
                     .ToByteArray(),
             };
             _connection.HandleMessageCore(cancel);
+        }
+
+        private static GlobalRequestMessage ForwardRequest(string address, uint port)
+            => new()
+            {
+                RequestName = "tcpip-forward",
+                WantReply = true,
+                RequestData = new SshDataWriter().Write(address, Encoding.ASCII).Write(port).ToByteArray(),
+            };
+
+        /// <summary>RFC 4254 section 7.1: "localhost" asks to listen on the loopback addresses.</summary>
+        [TestMethod]
+        public async Task Localhost_forward_binds_loopback_and_reports_the_requested_address()
+        {
+            _connection.TcpForwardRequestReceived += (_, e) => e.Accepted = true;
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+
+            _connection.HandleMessageCore(ForwardRequest("localhost", 0));
+            var reply = await peer.ReadPayloadAsync();
+            Assert.AreEqual(RequestSuccessMessage.MessageNumber, reply[0]);
+            var port = BinaryPrimitives.ReadUInt32BigEndian(reply.AsSpan(1));
+
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, (int)port);
+
+            // OpenSSH refuses a forwarded channel whose address is not
+            // literally the one it asked for.
+            var open = await peer.ReadPayloadAsync();
+            Assert.AreEqual(ChannelOpenMessage.MessageNumber, open[0]);
+            var reader = new SshDataReader(open.AsMemory(1));
+            Assert.AreEqual("forwarded-tcpip", reader.ReadString(Encoding.ASCII));
+            reader.ReadUInt32();
+            reader.ReadUInt32();
+            reader.ReadUInt32();
+            Assert.AreEqual("localhost", reader.ReadString(Encoding.ASCII));
+            Assert.AreEqual(port, reader.ReadUInt32());
+        }
+
+        /// <summary>Connects to the forwarded port as soon as the service logs that it is bound.</summary>
+        private sealed class ConnectWhenBoundSink : ILogSink, IDisposable
+        {
+            private readonly TcpClient _client = new();
+
+            public void Write(LogLevel level, string message, Exception? exception = null)
+            {
+                const string Prefix = "Reverse forward bound at 127.0.0.1:";
+                if (!message.StartsWith(Prefix, StringComparison.Ordinal))
+                    return;
+
+                _client.Connect(IPAddress.Loopback, int.Parse(message.AsSpan(Prefix.Length).TrimEnd('.')));
+                System.Threading.Thread.Sleep(300); // time for an early CHANNEL_OPEN
+            }
+
+            public void Dispose() => _client.Dispose();
+        }
+
+        /// <summary>RFC 4254 section 7.1: for port 0, only the reply tells the peer which port was allocated.</summary>
+        [TestMethod]
+        public async Task Forwarded_channel_opens_only_after_the_forward_reply()
+        {
+            _connection.TcpForwardRequestReceived += (_, e) => e.Accepted = true;
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            using var sink = new ConnectWhenBoundSink();
+            Log.Configure(new LogOptions { Sink = sink });
+            try
+            {
+                _connection.HandleMessageCore(ForwardRequest("127.0.0.1", 0));
+
+                // The peer learns the allocated port from the reply; a channel
+                // for a port it does not know yet would be refused.
+                Assert.AreEqual(RequestSuccessMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+                Assert.AreEqual(ChannelOpenMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+            }
+            finally
+            {
+                Log.Configure(null);
+            }
+        }
+
+        /// <summary>RFC 4254 section 5.4: a request with want_reply gets SUCCESS or FAILURE.</summary>
+        [TestMethod]
+        public async Task Agent_forwarding_request_is_answered_when_a_reply_is_wanted()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            _connection.HandleMessageCore(OpenSessionMessage());
+            Assert.AreEqual(ChannelOpenConfirmationMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+
+            _connection.HandleMessageCore(LoadChannelRequest("auth-agent-req@openssh.com", wantReply: true));
+
+            Assert.AreEqual(ChannelFailureMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        /// <summary>RFC 4254 section 5.4: a request with want_reply=false must not get a reply.</summary>
+        [TestMethod]
+        public async Task Putty_window_probe_without_want_reply_gets_no_reply()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            _connection.HandleMessageCore(OpenSessionMessage());
+            Assert.AreEqual(ChannelOpenConfirmationMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+
+            _connection.HandleMessageCore(LoadChannelRequest("winadj@putty.projects.tartarus.org", wantReply: false));
+            _connection.HandleMessageCore(LoadChannelRequest("keepalive@openssh.com", wantReply: true));
+
+            Assert.AreEqual(ChannelSuccessMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        /// <summary>RFC 4254 section 5.4: a request with want_reply gets FAILURE on a non-session channel.</summary>
+        [TestMethod]
+        public async Task Session_request_on_a_forwarded_channel_answers_failure_when_want_reply_is_set()
+        {
+            _connection.TcpForwardRequestReceived += (_, e) => e.Accepted = true;
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            _connection.HandleMessageCore(ForwardRequest("127.0.0.1", 0));
+            var reply = await peer.ReadPayloadAsync();
+            Assert.AreEqual(RequestSuccessMessage.MessageNumber, reply[0]);
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, (int)BinaryPrimitives.ReadUInt32BigEndian(reply.AsSpan(1)));
+            Assert.AreEqual(ChannelOpenMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+            _connection.HandleMessageCore(new ChannelOpenConfirmationMessage
+            {
+                RecipientChannel = 0,
+                SenderChannel = 5,
+                InitialWindowSize = 0x200000,
+                MaximumPacketSize = 32768,
+            });
+
+            _connection.HandleMessageCore(LoadChannelRequest("simple@putty.projects.tartarus.org", wantReply: true));
+            Assert.AreEqual(ChannelFailureMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+
+            _connection.HandleMessageCore(LoadChannelRequest("shell", wantReply: true));
+            Assert.AreEqual(ChannelFailureMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        /// <summary>RFC 4254 section 5.4: an unrecognized request with want_reply gets FAILURE, on any channel type.</summary>
+        [TestMethod]
+        public async Task Putty_window_probe_is_answered_on_a_forwarded_channel()
+        {
+            _connection.TcpForwardRequestReceived += (_, e) => e.Accepted = true;
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            _connection.HandleMessageCore(ForwardRequest("127.0.0.1", 0));
+            var reply = await peer.ReadPayloadAsync();
+            Assert.AreEqual(RequestSuccessMessage.MessageNumber, reply[0]);
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, (int)BinaryPrimitives.ReadUInt32BigEndian(reply.AsSpan(1)));
+            Assert.AreEqual(ChannelOpenMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+            _connection.HandleMessageCore(new ChannelOpenConfirmationMessage
+            {
+                RecipientChannel = 0,
+                SenderChannel = 5,
+                InitialWindowSize = 0x200000,
+                MaximumPacketSize = 32768,
+            });
+
+            _connection.HandleMessageCore(LoadChannelRequest("winadj@putty.projects.tartarus.org", wantReply: true));
+
+            Assert.AreEqual(ChannelFailureMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        /// <summary>RFC 4254 section 5.2: extended data consumes the same window as ordinary data.</summary>
+        [TestMethod]
+        public async Task Extended_data_is_discarded_but_replenishes_the_window()
+        {
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            _connection.HandleMessageCore(OpenSessionMessage());
+            Assert.AreEqual(ChannelOpenConfirmationMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+
+            // Just over half the window, the point at which it is topped up.
+            Assert.IsTrue(MessageRegistry.TryCreate(ChannelExtendedDataMessage.MessageNumber, out var message));
+            message.Load(TestMessages.Payload(ChannelExtendedDataMessage.MessageNumber)
+                .Write(0u)
+                .Write(1u)
+                .WriteBinary(new byte[32 * 1024])
+                .ToByteArray());
+            for (var i = 0; i < 33; i++)
+                _connection.HandleMessageCore((ConnectionServiceMessage)message);
+
+            Assert.AreEqual(ChannelWindowAdjustMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+        }
+
+        [TestMethod]
+        public void Service_teardown_runs_channel_handlers_without_the_service_lock()
+        {
+            _connection.HandleMessageCore(OpenSessionMessage());
+            var channels = (Dictionary<uint, Channel>)typeof(ConnectionService)
+                .GetField("_channels", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .GetValue(_connection)!;
+            Assert.IsTrue(System.Threading.SpinWait.SpinUntil(() => channels.Count == 1, TimeSpan.FromSeconds(5)));
+            var channel = channels[0];
+
+            var lockFree = false;
+            channel.ForceClosed += (_, _) =>
+                lockFree = Task.Run(() => _connection.RemoveChannel(channel)).Wait(TimeSpan.FromSeconds(2));
+            _connection.CloseService();
+
+            Assert.IsTrue(lockFree, "another thread could not reach the service during teardown");
+        }
+
+        /// <summary>Plays a peer whose answer to a CHANNEL_OPEN is handled before the opening thread runs on.</summary>
+        private sealed class AnswerOpenAtOnceSink(ConnectionService connection) : ILogSink
+        {
+            public void Write(LogLevel level, string message, Exception? exception = null)
+            {
+                if (!message.StartsWith("Sent msg=ForwardedTcpIpOpenMessage", StringComparison.Ordinal))
+                    return;
+
+                connection.HandleMessageCore(new ChannelOpenConfirmationMessage
+                {
+                    RecipientChannel = 0,
+                    SenderChannel = 5,
+                    InitialWindowSize = 0x200000,
+                    MaximumPacketSize = 32768,
+                });
+                connection.HandleMessageCore(new ChannelDataMessage { RecipientChannel = 0, Data = "banner"u8.ToArray() });
+                connection.HandleMessageCore(new ChannelEofMessage { RecipientChannel = 0 });
+                connection.HandleMessageCore(new ChannelCloseMessage { RecipientChannel = 0 });
+                System.Threading.Thread.Sleep(300); // time for the message loop to handle them
+            }
+        }
+
+        [TestMethod]
+        public async Task Forwarded_channel_loses_nothing_the_peer_sends_at_once()
+        {
+            _connection.TcpForwardRequestReceived += (_, e) => e.Accepted = true;
+            using var peer = await PlaintextPeer.StartAsync(_session, _clientSocket);
+            _connection.HandleMessageCore(ForwardRequest("127.0.0.1", 0));
+            var reply = await peer.ReadPayloadAsync();
+            Assert.AreEqual(RequestSuccessMessage.MessageNumber, reply[0]);
+
+            Log.Configure(new LogOptions { MinLevel = LogLevel.Trace, Sink = new AnswerOpenAtOnceSink(_connection) });
+            try
+            {
+                using var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, (int)BinaryPrimitives.ReadUInt32BigEndian(reply.AsSpan(1)));
+                using var reader = new System.IO.StreamReader(client.GetStream());
+                Assert.AreEqual("banner", await reader.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+
+                Assert.AreEqual(ChannelOpenMessage.MessageNumber, (await peer.ReadPayloadAsync())[0]);
+                byte[] payload;
+                do
+                    payload = await peer.ReadPayloadAsync();
+                while (payload[0] == ChannelEofMessage.MessageNumber);
+                Assert.AreEqual(ChannelCloseMessage.MessageNumber, payload[0]);
+            }
+            finally
+            {
+                Log.Configure(null);
+            }
         }
 
         [TestMethod]

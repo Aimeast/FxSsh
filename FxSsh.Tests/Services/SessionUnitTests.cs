@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
 using FxSsh;
@@ -66,6 +67,36 @@ namespace FxSsh.Tests.Services
             await session.StartAsync(); // must complete without error
             session.Disconnect();
             server.Dispose();
+        }
+
+        [TestMethod]
+        public async Task StartAsync_after_Disconnect_returns_immediately()
+        {
+            // A host that refuses a client in SshServer.ConnectionAccepted
+            // disconnects the session before the server starts it.
+            var (client, server) = CreateSocketPair();
+            var session = new Session(server, new Dictionary<string, string>(), "SSH-2.0-X");
+
+            await session.DisconnectAsync();
+            await session.StartAsync(); // must complete without error
+
+            client.Dispose();
+        }
+
+        [TestMethod]
+        public async Task StartAsync_returns_when_session_is_already_marked_disconnected()
+        {
+            var (client, server) = CreateSocketPair();
+            using (client)
+            using (server)
+            {
+                var session = new Session(server, new Dictionary<string, string>(), "SSH-2.0-X");
+                typeof(Session)
+                    .GetField("_disconnected", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .SetValue(session, true);
+
+                await session.StartAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
         }
 
         [TestMethod]
@@ -258,6 +289,46 @@ namespace FxSsh.Tests.Services
         }
 
         [TestMethod]
+        public async Task Keepalive_counter_is_reset_by_any_inbound_packet()
+        {
+            var (client, server) = CreateSocketPair();
+            try
+            {
+                var session = new Session(server, new Dictionary<string, string>(), "SSH-2.0-X");
+                var disconnected = new TaskCompletionSource<bool>();
+                session.Disconnected += (_, _) => disconnected.TrySetResult(true);
+
+                session.ConfigureKeepalive(TimeSpan.FromMilliseconds(400));
+                _ = session.StartAsync();
+                await client.SendAsync("SSH-2.0-X\r\n"u8.ToArray(), SocketFlags.None);
+
+                // The peer never answers a probe but sends a packet every
+                // 550 ms (~1.4 probe intervals), leaving ample jitter headroom
+                // so three consecutive probes are never missed.
+                var ignore = new byte[]
+                {
+                    0x00, 0x00, 0x00, 0x0C, // packet length = 12
+                    0x06,                   // padding length = 6
+                    0x02,                   // SSH_MSG_IGNORE
+                    0x00, 0x00, 0x00, 0x00, // empty data string
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                };
+
+                for (var i = 0; i < 8; i++)
+                {
+                    await Task.Delay(550);
+                    Assert.IsFalse(disconnected.Task.IsCompleted, $"disconnected a live peer after {(i + 1) * 550} ms");
+                    await client.SendAsync(ignore, SocketFlags.None);
+                }
+            }
+            finally
+            {
+                client.Dispose();
+                server.Dispose();
+            }
+        }
+
+        [TestMethod]
         public async Task Inactivity_timeout_disconnects_an_idle_session()
         {
             var (client, server) = CreateSocketPair();
@@ -346,6 +417,51 @@ namespace FxSsh.Tests.Services
             {
                 client.Dispose();
                 server.Dispose();
+            }
+        }
+
+        /// <summary>RFC 4253 section 11.3: every implementation must understand DEBUG, though it may ignore it.</summary>
+        [TestMethod]
+        public async Task Debug_message_is_not_answered_as_unimplemented()
+        {
+            var (client, server) = CreateSocketPair();
+            using (client)
+            using (server)
+            {
+                var session = new Session(server, new Dictionary<string, string>(), "SSH-2.0-X");
+                using var peer = await PlaintextPeer.StartAsync(session, client);
+                await peer.SendVersionAsync();
+
+                await peer.SendPayloadAsync([4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                await peer.SendPayloadAsync([200]); // unknown type, sequence number 1
+
+                byte[] payload;
+                do
+                    payload = await peer.ReadPayloadAsync();
+                while (payload[0] == 20); // the server's KEXINIT
+
+                CollectionAssert.AreEqual(new byte[] { 3, 0, 0, 0, 1 }, payload);
+            }
+        }
+
+        [TestMethod]
+        public async Task Timeouts_configured_after_a_disconnect_start_no_timer()
+        {
+            var (client, server) = CreateSocketPair();
+            using (client)
+            using (server)
+            {
+                var session = new Session(server, new Dictionary<string, string>(), "SSH-2.0-X");
+                await session.DisconnectAsync();
+
+                session.ConfigureKeepalive(TimeSpan.FromMinutes(1));
+                session.ConfigureInactivityTimeout(TimeSpan.FromMinutes(1));
+
+                // Nothing disposes a timer created now; it would keep the
+                // session in memory for the life of the process.
+                Assert.IsNull(typeof(Session)
+                    .GetField("_lifecycleTimer", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .GetValue(session));
             }
         }
 

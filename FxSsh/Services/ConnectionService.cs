@@ -40,9 +40,9 @@ namespace FxSsh.Services
         private int _serverChannelCounter = -1;
 
         // Reverse port forwarding: one listener per (address, port) the peer
-        // requested via "tcpip-forward". Keyed by (address, port) using the
-        // bound endpoint the listener actually used (so cancel-tcpip-forward
-        // matches against the bound port the peer learned from our SUCCESS).
+        // requested via "tcpip-forward". Keyed by the address as requested and
+        // the bound port (so cancel-tcpip-forward matches against the bound
+        // port the peer learned from our SUCCESS).
         private readonly Dictionary<(string address, uint port), PortForwardingService> _forwarders = new();
 
         /// <summary>
@@ -94,8 +94,9 @@ namespace FxSsh.Services
         /// for client-initiated forwarding, or "forwarded-tcpip" when a
         /// connection arrives on a reverse-forwarded listener. The channel is
         /// already confirmed at this point, so the event is informational
-        /// (target host, port and originator); no accept/reject decision is
-        /// sent back to the peer.
+        /// (target host, port and originator); a handler that does not want
+        /// the connection must close the channel. Without any handler the
+        /// open is refused.
         /// </summary>
         public event EventHandler<TcpRequestArgs> TcpForwardRequest;
 
@@ -121,23 +122,30 @@ namespace FxSsh.Services
             while (_messageChannel.Reader.TryRead(out var pending))
                 (pending as ChannelDataMessage)?.DataLease?.ReleaseIfNotRetained();
 
+            Channel[] channels;
+            PortForwardingService[] forwarders;
             lock (_locker)
             {
-                foreach (var channel in _channels.Values.ToArray())
-                {
-                    // One failing channel teardown must not abort the close of
-                    // the remaining channels or the reverse-forward listeners.
-                    try { channel.ForceClose(); }
-                    catch (Exception ex) { Log.Warn($"Force-closing a channel during session teardown failed: {ex.Message}"); }
-                }
-
-                // Tear down all reverse-forward listeners; their TCP sockets
-                // are independent of the SSH session and must not outlive it.
-                foreach (var fwd in _forwarders.Values)
-                {
-                    try { fwd.Dispose(); } catch { }
-                }
+                channels = [.. _channels.Values];
+                forwarders = [.. _forwarders.Values];
                 _forwarders.Clear();
+            }
+
+            // Outside the lock: both calls take locks of their own and run
+            // handlers that may wait for a thread that needs this one.
+            foreach (var channel in channels)
+            {
+                // One failing channel teardown must not abort the close of
+                // the remaining channels or the reverse-forward listeners.
+                try { channel.ForceClose(); }
+                catch (Exception ex) { Log.Warn($"Force-closing a channel during session teardown failed: {ex.Message}"); }
+            }
+
+            // Tear down all reverse-forward listeners; their TCP sockets
+            // are independent of the SSH session and must not outlive it.
+            foreach (var fwd in forwarders)
+            {
+                try { fwd.Dispose(); } catch { }
             }
         }
 
@@ -245,6 +253,7 @@ namespace FxSsh.Services
                 case ChannelOpenConfirmationMessage m: HandleMessage(m); break;
                 case ChannelOpenFailureMessage m: HandleMessage(m); break;
                 case ChannelDataMessage m: HandleMessage(m); break;
+                case ChannelExtendedDataMessage m: HandleMessage(m); break;
                 case ChannelWindowAdjustMessage m: HandleMessage(m); break;
                 case ChannelEofMessage m: HandleMessage(m); break;
                 case ChannelCloseMessage m: HandleMessage(m); break;
@@ -288,6 +297,8 @@ namespace FxSsh.Services
 
         private void HandleMessage(ForwardedTcpIpMessage message)
         {
+            if (RefuseUnhandledTcpChannel(message))
+                return;
             var channel = HandleChannelOpenMessage(message);
             if (channel == null)
                 return;
@@ -359,8 +370,13 @@ namespace FxSsh.Services
             PortForwardingService fwd;
             try
             {
-                fwd = new PortForwardingService(address, port, OpenForwardedChannel);
-                fwd.Start();
+                // Report the address as the peer wrote it: OpenSSH matches it
+                // literally against its request, so "localhost" must not come
+                // back as "127.0.0.1", nor "" as "0.0.0.0".
+                fwd = new PortForwardingService(address, port,
+                    (_, boundPort, originatorIP, originatorPort) =>
+                        OpenForwardedChannel(address, boundPort, originatorIP, originatorPort));
+                fwd.Bind();
             }
             catch
             {
@@ -372,7 +388,7 @@ namespace FxSsh.Services
 
             Log.Info($"Reverse forward bound at {fwd.BoundAddress}:{fwd.BoundPort}.");
             lock (_locker)
-                _forwarders[(fwd.BoundAddress, fwd.BoundPort)] = fwd;
+                _forwarders[(address, fwd.BoundPort)] = fwd;
 
             if (message.WantReply)
             {
@@ -389,6 +405,10 @@ namespace FxSsh.Services
                     _session.SendMessage(new RequestSuccessMessage());
                 }
             }
+
+            // Only now: a channel opened before the reply would name a port
+            // the peer has not been told about.
+            fwd.BeginAccept();
         }
 
         private void HandleCancelTcpIpForward(GlobalRequestMessage message)
@@ -414,7 +434,7 @@ namespace FxSsh.Services
             {
                 if (!_forwarders.TryGetValue((address, port), out fwd))
                 {
-                    // Address may have been normalized by the listener (e.g. Any).
+                    // The peer may spell the address differently when cancelling.
                     // Fall back by port alone, but only when exactly one
                     // listener matches: with several listeners on the same
                     // port across addresses, guessing would tear down the
@@ -456,15 +476,21 @@ namespace FxSsh.Services
 
         /// <summary>
         /// Factory called by PortForwardingService for each inbound TCP connection.
-        /// Sends SSH_MSG_CHANNEL_OPEN "forwarded-tcpip" to the peer, returns the
-        /// pending channel handle. Returns null if the peer rejects the open.
+        /// Registers the pending channel; PortForwardingService has it send
+        /// SSH_MSG_CHANNEL_OPEN "forwarded-tcpip" once the bridge is wired up.
+        /// Returns null when the channel limit has been reached.
         /// </summary>
-        private Channel OpenForwardedChannel(string boundAddress, uint boundPort,
+        private Channel OpenForwardedChannel(string requestedAddress, uint boundPort,
             string originatorIP, uint originatorPort)
         {
             var serverChannelId = (uint)Interlocked.Increment(ref _serverChannelCounter);
 
-            var channel = new PendingForwardedChannel(this, serverChannelId);
+            var channel = new PendingForwardedChannel(this, serverChannelId, new ForwardedTcpIpOpenMessage(
+                serverChannelId,
+                Session.InitialLocalWindowSize,
+                Session.LocalChannelDataPacketSize,
+                requestedAddress, boundPort,
+                originatorIP, originatorPort));
             lock (_locker)
             {
                 if (_channels.Count >= _session.Limits.MaximumChannels)
@@ -476,17 +502,6 @@ namespace FxSsh.Services
                 }
                 _channels[serverChannelId] = channel;
             }
-
-            if (Log.IsEnabled(LogLevel.Trace))
-                Log.Trace($"Forwarded channel {serverChannelId} opened to peer, awaiting confirmation.");
-
-            var open = new ForwardedTcpIpOpenMessage(
-                serverChannelId,
-                Session.InitialLocalWindowSize,
-                Session.LocalChannelDataPacketSize,
-                boundAddress, boundPort,
-                originatorIP, originatorPort);
-            _session.SendMessage(open);
 
             return channel;
         }
@@ -562,13 +577,24 @@ namespace FxSsh.Services
             // (buffering outbound data until OPEN_CONFIRMATION resolves the
             // peer window); the 5-parameter public ctor would leave the peer
             // window at zero and stall every send forever.
-            public PendingForwardedChannel(ConnectionService svc, uint serverChannelId)
-                : base(svc, serverChannelId) { }
+            public PendingForwardedChannel(ConnectionService svc, uint serverChannelId, ForwardedTcpIpOpenMessage open)
+                : base(svc, serverChannelId) => _open = open;
+
+            private readonly ForwardedTcpIpOpenMessage _open;
+
+            internal override void SendOpen()
+            {
+                if (Log.IsEnabled(LogLevel.Trace))
+                    Log.Trace($"Forwarded channel {ServerChannelId} opened to peer, awaiting confirmation.");
+                _connectionService._session.SendMessage(_open);
+            }
         }
 
         private void HandleMessage(DirectTcpIpMessage message)
         {
             Log.Info($"Direct TCP forward requested: {message.Host}:{message.Port}.");
+            if (RefuseUnhandledTcpChannel(message))
+                return;
             var channel = HandleChannelOpenMessage(message);
             if (channel == null)
                 return;
@@ -611,19 +637,28 @@ namespace FxSsh.Services
                     break;
                 case "simple@putty.projects.tartarus.org":
                     //https://tartarus.org/~simon/putty-snapshots/htmldoc/AppendixF.html
-                    if (message.WantReply
-                        && TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var simpleChannel))
+                    if (TryFindSessionChannelForRequest(message, out var simpleChannel) && message.WantReply)
                     {
                         _session.SendMessage(new ChannelSuccessMessage { RecipientChannel = simpleChannel.ClientChannelId });
                     }
                     break;
                 case "winadj@putty.projects.tartarus.org":
                     //https://tartarus.org/~simon/putty-snapshots/htmldoc/AppendixF.html
-                    if (TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var winAdjChannel))
+                    if (message.WantReply
+                        && TryFindChannelByServerId<Channel>(message.RecipientChannel, out var winAdjChannel))
+                    {
                         _session.SendMessage(new ChannelFailureMessage { RecipientChannel = winAdjChannel.ClientChannelId });
+                    }
                     break;
                 case "auth-agent-req@openssh.com":
                     // https://github.com/openssh/openssh-portable/blob/V_8_0_P1/session.c#L2225
+                    // Agent forwarding is not supported. Replies are matched by
+                    // order, so a missing one would misalign those that follow.
+                    if (message.WantReply
+                        && TryFindChannelByServerId<Channel>(message.RecipientChannel, out var agentChannel))
+                    {
+                        _session.SendMessage(new ChannelFailureMessage { RecipientChannel = agentChannel.ClientChannelId });
+                    }
                     break;
                 case "keepalive@openssh.com":
                     // OpenSSH liveness probe sent on a specific channel rather
@@ -657,7 +692,7 @@ namespace FxSsh.Services
 
         private void HandleMessage(EnvMessage message)
         {
-            if (!TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var channel))
+            if (!TryFindSessionChannelForRequest(message, out var channel))
                 return;
 
             EnvReceived?.Invoke(this, new EnvironmentArgs(channel, message.Name, message.Value, _auth));
@@ -668,7 +703,7 @@ namespace FxSsh.Services
 
         private void HandleMessage(PtyRequestMessage message)
         {
-            if (!TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var channel))
+            if (!TryFindSessionChannelForRequest(message, out var channel))
                 return;
 
             PtyReceived?.Invoke(this,
@@ -699,6 +734,11 @@ namespace FxSsh.Services
                 return;
             }
             channel.OnData(message.DataLease ?? ChannelDataLease.Wrap(message.Data));
+        }
+
+        private void HandleMessage(ChannelExtendedDataMessage message)
+        {
+            FindChannelByServerIdOrNull<Channel>(message.RecipientChannel)?.DiscardData(message.DataLength);
         }
 
         private void HandleMessage(ChannelWindowAdjustMessage message)
@@ -793,6 +833,23 @@ namespace FxSsh.Services
             return channel;
         }
 
+        /// <summary>
+        /// Refuses a TCP channel when the host has no
+        /// <see cref="TcpForwardRequest"/> handler. Nothing would ever serve
+        /// or close it, so confirming it would leave the client waiting until
+        /// the session ends.
+        /// </summary>
+        private bool RefuseUnhandledTcpChannel(ChannelOpenMessage message)
+        {
+            if (TcpForwardRequest != null)
+                return false;
+
+            Log.Warn($"Refusing channel open ({message.ChannelType}): TCP forwarding is not handled by the host.");
+            SendOpenFailure(message.SenderChannel, ChannelOpenFailureReason.AdministrativelyProhibited,
+                "TCP forwarding is not enabled.");
+            return true;
+        }
+
         private void SendOpenFailure(uint senderChannel, ChannelOpenFailureReason reason, string description)
         {
             _session.SendMessage(new ChannelOpenFailureMessage
@@ -805,7 +862,7 @@ namespace FxSsh.Services
 
         private void HandleMessage(ShellRequestMessage message)
         {
-            if (!TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var channel))
+            if (!TryFindSessionChannelForRequest(message, out var channel))
                 return;
 
             Log.Info($"Shell requested on channel {channel.ServerChannelId}.");
@@ -821,7 +878,7 @@ namespace FxSsh.Services
 
         private void HandleMessage(CommandRequestMessage message)
         {
-            if (!TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var channel))
+            if (!TryFindSessionChannelForRequest(message, out var channel))
                 return;
 
             Log.Info($"Exec requested on channel {channel.ServerChannelId}: \"{message.Command}\".");
@@ -837,7 +894,7 @@ namespace FxSsh.Services
 
         private void HandleMessage(SubsystemRequestMessage message)
         {
-            if (!TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var channel))
+            if (!TryFindSessionChannelForRequest(message, out var channel))
                 return;
 
             Log.Info($"Subsystem requested on channel {channel.ServerChannelId}: {message.Name}.");
@@ -866,7 +923,7 @@ namespace FxSsh.Services
 
         private void HandleMessage(WindowChangeMessage message)
         {
-            if (!TryFindChannelByServerId<SessionChannel>(message.RecipientChannel, out var channel))
+            if (!TryFindSessionChannelForRequest(message, out var channel))
                 return;
 
             channel.OnWindowChange(new WindowChangeArgs(channel, message.WidthColumns, message.HeightRows, message.WidthPixels, message.HeightPixels));
@@ -875,6 +932,23 @@ namespace FxSsh.Services
             // section 6.7 allows a client to request an acknowledgement.
             if (message.WantReply)
                 _session.SendMessage(new ChannelSuccessMessage { RecipientChannel = channel.ClientChannelId });
+        }
+
+        /// <summary>
+        /// Looks up a <see cref="SessionChannel"/> for a session-only channel
+        /// request. If the id refers to another channel type (such as a
+        /// forwarded TCP channel) and <see cref="ChannelRequestMessage.WantReply"/>
+        /// is set, answers FAILURE so reply ordering stays aligned.
+        /// </summary>
+        private bool TryFindSessionChannelForRequest(ChannelRequestMessage message, out SessionChannel channel)
+        {
+            if (TryFindChannelByServerId(message.RecipientChannel, out channel))
+                return true;
+
+            if (message.WantReply && TryFindChannelByServerId<Channel>(message.RecipientChannel, out var other))
+                _session.SendMessage(new ChannelFailureMessage { RecipientChannel = other.ClientChannelId });
+
+            return false;
         }
 
         /// <summary>

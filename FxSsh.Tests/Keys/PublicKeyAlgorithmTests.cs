@@ -46,6 +46,31 @@ namespace FxSsh.Tests.Keys
         }
 
         [TestMethod]
+        public void RsaKey_accepts_signatures_with_leading_zeros_omitted()
+        {
+            // RFC 8332 section 3: some signers drop leading zeros of S. One
+            // signature in 256 starts with a zero byte; sign until one does.
+            var key = new RsaKey(256, NewRsaPem());
+            byte[] data;
+            byte[] signature;
+            var counter = 0;
+            do
+            {
+                Assert.IsTrue(counter < 10000, "no signature with a leading zero found");
+                data = BitConverter.GetBytes(counter++);
+                signature = key.SignData(data);
+            }
+            while (signature[0] != 0);
+
+            var shortened = signature.SkipWhile(b => b == 0).ToArray();
+            Assert.IsTrue(key.VerifyData(data, shortened));
+            Assert.IsTrue(key.VerifyHash(SHA256.HashData(data), shortened));
+
+            Assert.IsFalse(key.VerifyData(data, shortened[1..]));
+            Assert.IsFalse(key.VerifyData(data, Array.Empty<byte>()));
+        }
+
+        [TestMethod]
         public void RsaKey_key_blob_round_trips_and_fingerprints_are_stable()
         {
             var pem = NewRsaPem();
@@ -130,6 +155,28 @@ namespace FxSsh.Tests.Keys
             var hash = SHA256.HashData(data);
             var hashSignature = key.SignHash(hash);
             Assert.IsTrue(key.VerifyHash(hash, hashSignature));
+        }
+
+        [TestMethod]
+        public void EcdsaKey_signatures_use_minimal_mpints()
+        {
+            // PuTTY-based clients reject a padded r or s. Almost half of all
+            // nistp521 signatures have a component with a spare leading zero,
+            // so 64 signatures cannot all avoid the case by luck.
+            var key = new EcdsaKey("nistp521", NewEcdsaPem("nistp521"));
+            for (var i = 0; i < 64; i++)
+            {
+                var data = BitConverter.GetBytes(i);
+                var signature = key.SignData(data);
+                var reader = new SshDataReader(signature);
+                foreach (var name in new[] { "r", "s" })
+                {
+                    var mpint = reader.ReadBinary();
+                    Assert.IsFalse(mpint[0] == 0 && (mpint[1] & 0x80) == 0,
+                        $"signature {i}: {name} has an unnecessary leading zero");
+                }
+                Assert.IsTrue(key.VerifyData(data, signature));
+            }
         }
 
         [TestMethod]
